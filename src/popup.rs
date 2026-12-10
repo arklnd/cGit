@@ -424,6 +424,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "fetch / pull / push (push sets upstream automatically)",
             ),
             ("w", "toggle the diff layout: unified / side-by-side"),
+            ("z", "toggle unchanged lines: folded / show the whole file"),
             ("r", "refresh   (status also refreshes automatically)"),
             ("O", "open another repository"),
             ("?", "this help"),

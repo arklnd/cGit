@@ -35,6 +35,22 @@ pub struct Git {
 pub struct DiffOpts {
     pub context: u8,
     pub ignore_ws: bool,
+    /// Ask for the whole file instead of `context` lines around each change.
+    pub full: bool,
+}
+
+/// A context size larger than any file we expect to show.
+const FULL_CONTEXT: u32 = 100_000;
+
+impl DiffOpts {
+    fn context_flag(self) -> String {
+        let n = if self.full {
+            FULL_CONTEXT
+        } else {
+            self.context as u32
+        };
+        format!("-U{n}")
+    }
 }
 
 impl Default for DiffOpts {
@@ -42,6 +58,7 @@ impl Default for DiffOpts {
         DiffOpts {
             context: 3,
             ignore_ws: false,
+            full: false,
         }
     }
 }
@@ -135,7 +152,7 @@ impl Git {
         let mut args = vec![
             "diff".to_string(),
             "--no-ext-diff".to_string(),
-            format!("-U{}", self.diff.context),
+            self.diff.context_flag(),
         ];
         if self.diff.ignore_ws {
             args.push("-w".to_string());
@@ -367,7 +384,7 @@ impl Git {
             "show".to_string(),
             "-p".to_string(),
             "--format=".to_string(),
-            format!("-U{}", self.diff.context),
+            self.diff.context_flag(),
         ];
         if self.diff.ignore_ws {
             base.push("-w".to_string());

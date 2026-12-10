@@ -13,7 +13,7 @@ use crate::git::{Branch, DiffOpts, Git, RepoState, Stash};
 use crate::popup::{
     CommitPopup, ConfirmPopup, HelpPopup, InputPopup, MenuPopup, MessagePopup, Outcome, Popup,
 };
-use crate::settings::Settings;
+use crate::settings::{Settings, Unchanged};
 use crate::switcher::Switcher;
 use crate::views;
 
@@ -253,21 +253,30 @@ impl App {
     pub fn view_opts(&self) -> ViewOpts {
         ViewOpts {
             layout: self.settings.diff_layout,
+            unchanged: self.settings.unchanged,
             tab_width: self.settings.tab_width as usize,
         }
     }
 
     fn apply_settings(&mut self) {
+        let full = self.settings.unchanged == Unchanged::Full;
         self.git.diff = DiffOpts {
             context: self.settings.context_lines,
             ignore_ws: self.settings.ignore_whitespace,
+            full,
         };
+        // a whole-file diff is split back into change blocks by the viewers
+        let group = full.then_some(self.settings.context_lines as usize);
+        self.changes.diff.group_context = group;
+        self.history.diff.group_context = group;
+        self.stash_view.diff.group_context = group;
     }
 
     /// Store new display settings, re-run the diffs that depend on them and save to disk.
     pub fn update_settings(&mut self, new: Settings) {
         let diff_changed = new.context_lines != self.settings.context_lines
-            || new.ignore_whitespace != self.settings.ignore_whitespace;
+            || new.ignore_whitespace != self.settings.ignore_whitespace
+            || new.unchanged != self.settings.unchanged;
         self.settings = new;
         self.apply_settings();
         if diff_changed {
@@ -282,6 +291,15 @@ impl App {
             self.flash_err(format!("Could not save settings: {e}"));
         }
         self.sync();
+    }
+
+    /// Fold unchanged areas away, or show the whole file.
+    pub fn toggle_unchanged(&mut self) {
+        let mut s = self.settings.clone();
+        s.unchanged = s.unchanged.toggle();
+        let label = s.unchanged.view_label();
+        self.update_settings(s);
+        self.flash_info(format!("Diff shows: {label}"));
     }
 
     pub fn toggle_diff_layout(&mut self) {
@@ -400,6 +418,7 @@ impl App {
             KeyCode::Char('?') => self.popup = Some(Popup::Help(HelpPopup { scroll: 0 })),
             KeyCode::Char(c @ '1'..='6') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
             KeyCode::Char('w') => self.toggle_diff_layout(),
+            KeyCode::Char('z') => self.toggle_unchanged(),
             KeyCode::Char('H') => {
                 let i = (self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len();
                 self.set_tab(Tab::ALL[i]);

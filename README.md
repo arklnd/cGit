@@ -20,7 +20,7 @@ Requires `git` on your `PATH`. Press `?` inside the app for the key reference.
 | **2 History** | Commit graph drawn as a tree (`●` commits, `◆` merges, `◉` HEAD) with branch/tag/remote badges. Commit details, per-file diffs with `+/−` counts, zoom mode, search, all-branches vs current-branch scope, lazy loading of older commits. Checkout, branch here, tag, cherry-pick, revert, reset (soft/mixed/hard), copy hash. |
 | **3 Branches** | Local, remote and tag lists with ahead/behind, what is unique to each side, switch, create, rename, delete (local, remote, tag), merge (ff / no-ff / squash), rebase. |
 | **4 Stashes** | List, preview the diff, new stash (includes untracked files), apply, pop, drop, branch from stash. |
-| **6 Settings** | **Git identity**: view and edit `user.name` / `user.email` for *this repository* and *globally*, see which one wins, remove a value. **Diff options**: unified or **side-by-side** layout, ignore whitespace, context lines, tab width. **Remotes**: list, add, change URL, rename, remove, and fetch a single remote. |
+| **6 Settings** | **Git identity**: view and edit `user.name` / `user.email` for *this repository* and *globally*, see which one wins, remove a value. **Diff options**: unified or **side-by-side** layout, **fold unchanged areas or show the whole file**, ignore whitespace, context lines, tab width. **Remotes**: list, add, change URL, rename, remove, and fetch a single remote. |
 | **5 Conflicts** | Resolve each hunk with *current / incoming / both / neither*, undo, save and stage; take a whole side; keep/remove files for delete conflicts; continue, abort or skip the running merge, rebase, cherry-pick or revert. Conflicts found after any operation take you here automatically. |
 | **Branch switcher** (`b`) | Fuzzy-searchable popup with match highlighting, All/Local/Remote/Tags filters, ahead/behind and last-commit preview. Remote branches become tracking branches, and typing an unknown name offers *Create branch*. |
 
@@ -36,7 +36,7 @@ for new branches), open another repository (`O`), and helpful recoveries instead
 ## Keys at a glance
 
 Global: `1`-`6` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` pull · `P` push ·
-`w` unified ⇄ side-by-side diff · `r` refresh · `O` open repo · `?` help · `q` quit
+`w` unified ⇄ side-by-side diff · `z` fold unchanged lines ⇄ whole file · `r` refresh · `O` open repo · `?` help · `q` quit
 
 | Changes | | History | |
 |---|---|---|---|
@@ -80,6 +80,12 @@ identity settings and keeps your commit message for when you are back.
 * **Identity and remotes are plain `git config` / `git remote` calls**, so nothing is stored
   outside git. Display options live in their own small file:
   `$CGIT_CONFIG`, else `$XDG_CONFIG_HOME/cgit/settings.conf`, else `~/.config/cgit/settings.conf`.
+* **Fold or whole file (`z`).** Folded (the default) shows each change with a few lines of
+  context and a marker such as `⋯ 18 unchanged lines hidden` where lines were left out. *Show
+  all* asks git for the entire file with the changes marked. Because git then returns one giant
+  hunk, cGit splits it back into change blocks using the same rules git uses (verified against
+  git's own output in the tests), so `n` / `N` and hunk staging keep working. Output is cut off
+  at 40,000 lines; hunk operations are refused on a cut-off diff.
 * While *Ignore whitespace* is on, staging or discarding single hunks is disabled, because a hunk
   produced with `-w` would not apply cleanly to the file.
 

@@ -10,7 +10,7 @@ use crate::app::{App, Tab};
 use crate::git::BranchKind;
 use crate::git::config::{ConfigScope, Identity, Remote};
 use crate::popup::{ConfirmPopup, InputPopup, Popup};
-use crate::settings::{CONTEXT_CHOICES, DiffLayout, TAB_CHOICES, cycle};
+use crate::settings::{CONTEXT_CHOICES, DiffLayout, TAB_CHOICES, Unchanged, cycle};
 use crate::theme;
 use crate::util::{shorten_left, truncate, width};
 use crate::views::{pane_block, title};
@@ -44,6 +44,7 @@ pub enum Row {
     Summary,
     Identity(Field, ConfigScope),
     Layout,
+    Unchanged,
     IgnoreWhitespace,
     Context,
     TabWidth,
@@ -78,6 +79,7 @@ pub fn rows(st: &State) -> Vec<Row> {
         Row::Identity(Field::Email, ConfigScope::Global),
         Row::Header("Diff"),
         Row::Layout,
+        Row::Unchanged,
         Row::IgnoreWhitespace,
         Row::Context,
         Row::TabWidth,
@@ -207,6 +209,7 @@ fn adjust(app: &mut App, row: &Row, dir: isize) {
     let mut s = app.settings.clone();
     match row {
         Row::Layout => s.diff_layout = s.diff_layout.toggle(),
+        Row::Unchanged => s.unchanged = s.unchanged.toggle(),
         Row::IgnoreWhitespace => s.ignore_whitespace = !s.ignore_whitespace,
         Row::Context => s.context_lines = cycle(&CONTEXT_CHOICES, s.context_lines, dir),
         Row::TabWidth => s.tab_width = cycle(&TAB_CHOICES, s.tab_width, dir),
@@ -476,6 +479,24 @@ fn row_line(app: &App, row: &Row, w: usize, remote_name_w: usize) -> Line<'stati
                 radio(s.diff_layout == DiffLayout::SideBySide, "Side-by-side"),
             ])
         }
+        Row::Unchanged => {
+            let radio = |on: bool, text: &str| {
+                if on {
+                    Span::styled(
+                        format!("(•) {text}  "),
+                        Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::styled(format!("( ) {text}  "), theme::muted())
+                }
+            };
+            Line::from(vec![
+                Span::raw("   "),
+                label("Unchanged lines", 20),
+                radio(s.unchanged == Unchanged::Fold, Unchanged::Fold.label()),
+                radio(s.unchanged == Unchanged::Full, Unchanged::Full.label()),
+            ])
+        }
         Row::IgnoreWhitespace => Line::from(vec![
             Span::raw("   "),
             label("Ignore whitespace", 20),
@@ -602,6 +623,27 @@ fn draw_details(app: &App, f: &mut Frame, area: Rect) {
                 ("w", "switch from any tab"),
             ]));
         }
+        Row::Unchanged => {
+            lines.push(bold("Unchanged lines"));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "Fold shows the changes with a few lines of context. Everything else is folded away, and a marker tells you how many lines were left out.",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "Show all displays the whole file with the changes marked. n / N still jump between changes, and hunk staging keeps working.",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "The context setting below decides how much surrounds each change in both modes. Very large files are cut off at 40,000 lines.",
+                theme::muted(),
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[
+                ("Enter h l", "switch"),
+                ("z", "switch from any tab"),
+            ]));
+        }
         Row::IgnoreWhitespace => {
             lines.push(bold("Ignore whitespace"));
             lines.push(Line::raw(""));
@@ -719,7 +761,7 @@ pub fn open(app: &mut App) {
 mod tests {
     use super::*;
     use crate::git::testutil::{TestRepo, add_bare_origin, clone_of};
-    use crate::settings::Settings;
+    use crate::settings::{Settings, Unchanged};
     use ratatui::crossterm::event::KeyCode;
     use std::time::{Duration, Instant};
 
@@ -1234,5 +1276,148 @@ mod tests {
                 .lines()
                 .any(|l| l.contains("beta") && l.contains("BETA CHANGED"))
         );
+    }
+
+    fn numbered_file(total: usize, changed: &[usize]) -> (String, String) {
+        let base: Vec<String> = (1..=total).map(|i| format!("line {i}")).collect();
+        let mut edited = base.clone();
+        for &c in changed {
+            edited[c - 1] = format!("CHANGED {c}");
+        }
+        (base.join("\n") + "\n", edited.join("\n") + "\n")
+    }
+
+    #[test]
+    fn z_switches_between_folded_and_the_whole_file() {
+        let r = TestRepo::new();
+        let (base, edited) = numbered_file(60, &[30]);
+        r.commit_file("a.txt", &base, "init");
+        r.write("a.txt", &edited);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.conf");
+        let mut app = App::new_with(r.git.clone(), Settings::default(), Some(path.clone()));
+
+        // folded: only the surroundings of line 30, with a marker for what is left out
+        let screen = render(&mut app, 140, 24);
+        assert!(screen.contains("CHANGED 30") && screen.contains("line 29"));
+        assert!(!screen.contains("line 1 ") && !screen.contains("line 60"));
+        assert!(screen.contains("unchanged lines hidden"));
+        assert!(screen.contains("folded"));
+
+        press(&mut app, 'z');
+        assert_eq!(app.settings.unchanged, Unchanged::Full);
+        assert_eq!(app.flash.as_ref().unwrap().text, "Diff shows: full file");
+        assert!(app.git.diff.full);
+        assert_eq!(app.changes.diff.group_context, Some(3));
+        let screen = render(&mut app, 140, 100);
+        assert!(
+            screen.contains("line 1 ") && screen.contains("line 60"),
+            "the whole file is shown"
+        );
+        assert!(screen.contains("CHANGED 30"));
+        assert!(!screen.contains("unchanged lines hidden"));
+        assert!(screen.contains("full file"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("unchanged_lines = full")
+        );
+
+        press(&mut app, 'z');
+        assert_eq!(app.settings.unchanged, Unchanged::Fold);
+        assert!(render(&mut app, 140, 24).contains("unchanged lines hidden"));
+    }
+
+    #[test]
+    fn full_file_mode_still_stages_one_block_at_a_time() {
+        let r = TestRepo::new();
+        let (base, edited) = numbered_file(100, &[10, 50, 90]);
+        r.commit_file("a.txt", &base, "init");
+        r.write("a.txt", &edited);
+        let mut app = App::new(r.git.clone());
+        press(&mut app, 'z');
+        assert_eq!(
+            app.changes.diff.diff.hunks.len(),
+            3,
+            "three change blocks in one big diff"
+        );
+
+        press(&mut app, 'l'); // focus the diff
+        press(&mut app, 'n'); // second block
+        assert_eq!(app.changes.diff.hunk, 1);
+        press(&mut app, ' ');
+        let staged = r.git.run(["diff", "--cached"]).unwrap();
+        assert!(staged.contains("CHANGED 50"));
+        assert!(!staged.contains("CHANGED 10") && !staged.contains("CHANGED 90"));
+        let rest = r.git.run(["diff"]).unwrap();
+        assert!(
+            rest.contains("CHANGED 10")
+                && rest.contains("CHANGED 90")
+                && !rest.contains("CHANGED 50")
+        );
+    }
+
+    #[test]
+    fn full_file_mode_applies_to_history_and_stashes_too() {
+        let r = TestRepo::new();
+        let (base, edited) = numbered_file(60, &[30]);
+        r.commit_file("a.txt", &base, "init");
+        r.commit_file("a.txt", &edited, "touch the middle");
+        let mut app = App::new(r.git.clone());
+        app.set_tab(Tab::History);
+        let folded = render(&mut app, 160, 40);
+        assert!(!folded.contains("line 60"));
+        press(&mut app, 'z');
+        let full = render(&mut app, 160, 100);
+        assert!(
+            full.contains("line 60") && full.contains("CHANGED 30"),
+            "{full}"
+        );
+
+        r.write("a.txt", &base);
+        r.sh(&["stash", "push", "-m", "wip"]);
+        app.refresh_all();
+        app.set_tab(Tab::Stashes);
+        let screen = render(&mut app, 160, 100);
+        assert!(
+            screen.contains("line 60") && screen.contains("CHANGED 30"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn the_settings_row_toggles_and_describes_the_option() {
+        let r = TestRepo::new();
+        let mut app = open_settings(&r);
+        select(&mut app, Row::Unchanged);
+        let screen = render(&mut app, 140, 30);
+        assert!(
+            screen.contains("Unchanged lines")
+                && screen.contains("(•) Fold")
+                && screen.contains("( ) Show all")
+        );
+        assert!(screen.contains("Fold shows the changes"));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.settings.unchanged, Unchanged::Full);
+        assert!(render(&mut app, 140, 30).contains("(•) Show all"));
+        press(&mut app, 'h');
+        assert_eq!(app.settings.unchanged, Unchanged::Fold);
+    }
+
+    #[test]
+    fn oversized_full_file_diffs_refuse_hunk_operations() {
+        let r = TestRepo::new();
+        let (base, edited) = numbered_file(45_000, &[10, 44_000]);
+        r.commit_file("big.txt", &base, "init");
+        r.write("big.txt", &edited);
+        let mut app = App::new(r.git.clone());
+        press(&mut app, 'z');
+        assert!(app.changes.diff.diff.truncated);
+        press(&mut app, 'l');
+        press(&mut app, ' ');
+        assert_eq!(app.status.staged_count(), 0, "nothing was staged");
+        assert!(app.flash.as_ref().unwrap().text.contains("cut off"));
+        let screen = render(&mut app, 120, 20);
+        assert!(!screen.contains("panicked"));
     }
 }

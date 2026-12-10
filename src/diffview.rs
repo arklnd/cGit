@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use crate::git::diff::{Diff, LineKind};
-use crate::settings::DiffLayout;
+use crate::settings::{DiffLayout, Unchanged};
 use crate::theme;
 use crate::util::{slice_width, width};
 
@@ -16,6 +16,7 @@ pub const MIN_SIDE_BY_SIDE_WIDTH: usize = 70;
 #[derive(Clone, Copy, Debug)]
 pub struct ViewOpts {
     pub layout: DiffLayout,
+    pub unchanged: Unchanged,
     pub tab_width: usize,
 }
 
@@ -96,6 +97,9 @@ pub struct DiffView {
     pub height: usize,
     pub width: usize,
     pub message: Option<String>,
+    /// When set the text holds the whole file and is split into change blocks with this much
+    /// context, so hunk navigation and staging keep working.
+    pub group_context: Option<usize>,
     rows: Vec<SbsRow>,
     /// Which layout the last render used; decides what `scroll` counts.
     shown_side_by_side: bool,
@@ -104,6 +108,9 @@ pub struct DiffView {
 impl DiffView {
     pub fn set_text(&mut self, text: &str, keep_position: bool) {
         self.diff = Diff::parse(text);
+        if let Some(ctx) = self.group_context {
+            self.diff.regroup(ctx);
+        }
         self.rows = build_rows(&self.diff);
         self.message = None;
         if keep_position {
@@ -269,16 +276,27 @@ pub fn render(
         view.scroll = view.to_row(top_line);
     }
 
+    // state label on the right, but only if it fits next to the title
+    let title_w = title.width();
     let mut block = Block::bordered()
         .title(title)
         .border_style(theme::border(focused));
-    if view.width >= 56 && !view.diff.is_empty() {
-        let label = match (opts.layout, want_split) {
-            (DiffLayout::SideBySide, true) => " side-by-side · w ",
-            (DiffLayout::SideBySide, false) => " unified (too narrow) ",
-            (DiffLayout::Unified, _) => " unified · w ",
+    if !view.diff.is_empty() {
+        let layout = match (opts.layout, want_split) {
+            (DiffLayout::SideBySide, true) => "side-by-side",
+            (DiffLayout::SideBySide, false) => "unified (narrow)",
+            (DiffLayout::Unified, _) => "unified",
         };
-        block = block.title_top(Line::styled(label, theme::muted()).right_aligned());
+        let candidates = [
+            format!(" {layout} · {} ", opts.unchanged.view_label()),
+            format!(" {layout} "),
+        ];
+        if let Some(label) = candidates
+            .into_iter()
+            .find(|c| title_w + width(c) + 4 <= view.width)
+        {
+            block = block.title_top(Line::styled(label, theme::muted()).right_aligned());
+        }
     }
     f.render_widget(block, area);
 
@@ -345,6 +363,20 @@ fn kind_style(kind: LineKind, raw: &str, selected: bool) -> (Style, Option<Color
     (style, bg)
 }
 
+/// "⋯ 18 unchanged lines hidden" for a hunk header behind which git folded lines away.
+fn fold_note(view: &DiffView, line: usize) -> Option<String> {
+    let h = view
+        .diff
+        .hunks
+        .iter()
+        .find(|h| h.start == line && !h.synthetic && h.hidden_before > 0)?;
+    let n = h.hidden_before;
+    Some(format!(
+        "⋯ {n} unchanged line{} hidden  ",
+        if n == 1 { "" } else { "s" }
+    ))
+}
+
 fn selection_bar(on: bool) -> Span<'static> {
     if on {
         Span::styled("▎", Style::new().fg(theme::ACCENT))
@@ -371,11 +403,13 @@ fn unified_lines(view: &DiffView, w: usize, focused: bool, tab: usize) -> Vec<Li
         } else {
             String::new()
         };
-        let text_w = w.saturating_sub(1 + gutter.len());
+        let note = fold_note(view, idx).unwrap_or_default();
+        let text_w = w.saturating_sub(1 + gutter.len() + width(&note));
         let text = slice_width(&clean(&l.raw, tab), view.hscroll, text_w);
         let mut line = Line::from(vec![
             selection_bar(in_sel),
             Span::styled(gutter, theme::muted()),
+            Span::styled(note, theme::muted().add_modifier(Modifier::ITALIC)),
             Span::styled(text, style),
         ]);
         if let Some(bg) = bg {
@@ -433,7 +467,13 @@ fn side_by_side_lines(view: &DiffView, w: usize, focused: bool, tab: usize) -> V
             SbsRow::Full(i) => {
                 let l = &view.diff.lines[i];
                 let (style, _) = kind_style(l.kind, &l.raw, in_sel);
-                let text = slice_width(&clean(&l.raw, tab), view.hscroll, w.saturating_sub(1));
+                let note = fold_note(view, i).unwrap_or_default();
+                let text_w = w.saturating_sub(1 + width(&note));
+                let text = slice_width(&clean(&l.raw, tab), view.hscroll, text_w);
+                spans.push(Span::styled(
+                    note,
+                    theme::muted().add_modifier(Modifier::ITALIC),
+                ));
                 spans.push(Span::styled(text, style));
             }
             SbsRow::Pair(l, r) => {
@@ -582,6 +622,7 @@ index 111..222 100644
                 true,
                 ViewOpts {
                     layout,
+                    unchanged: Unchanged::Fold,
                     tab_width: 4,
                 },
             )
@@ -683,6 +724,110 @@ index 111..222 100644
         assert!(
             rows.iter().any(|r| r.contains("@@ -21,2 +21,2 @@")),
             "selected hunk is revealed"
+        );
+    }
+
+    const FOLDED: &str = "diff --git a/f.txt b/f.txt
+index 111..222 100644
+--- a/f.txt
++++ b/f.txt
+@@ -5,3 +5,3 @@
+ a
+-b
++B
+ c
+@@ -40,3 +40,3 @@ fn tail
+ x
+-y
++Y
+ z
+";
+
+    #[test]
+    fn folded_diffs_say_how_many_lines_are_hidden() {
+        for layout in [DiffLayout::Unified, DiffLayout::SideBySide] {
+            let mut v = DiffView::default();
+            v.set_text(FOLDED, false);
+            let rows = draw(&mut v, 110, layout);
+            let all = rows.join("\n");
+            assert!(
+                all.contains("⋯ 4 unchanged lines hidden"),
+                "{layout:?}: lines before the first hunk\n{all}"
+            );
+            assert!(
+                all.contains("⋯ 32 unchanged lines hidden"),
+                "{layout:?}: gap between the hunks\n{all}"
+            );
+            assert!(
+                all.contains("@@ -40,3 +40,3 @@"),
+                "the header stays next to the marker"
+            );
+        }
+    }
+
+    #[test]
+    fn a_single_hidden_line_is_not_pluralised() {
+        let mut v = DiffView::default();
+        v.set_text("diff --git a/f b/f\n@@ -2,1 +2,1 @@\n-a\n+b\n", false);
+        assert!(
+            draw(&mut v, 100, DiffLayout::Unified)
+                .join("\n")
+                .contains("⋯ 1 unchanged line hidden")
+        );
+    }
+
+    #[test]
+    fn full_file_mode_has_no_fold_markers_and_one_block_per_change() {
+        let mut text = String::from("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,30 +1,30 @@\n");
+        for i in 1..=30 {
+            match i {
+                5 => text.push_str("-old five\n+new five\n"),
+                25 => text.push_str("-old 25\n+new 25\n"),
+                _ => text.push_str(&format!(" line {i}\n")),
+            }
+        }
+        let mut v = DiffView {
+            group_context: Some(3),
+            ..Default::default()
+        };
+        v.set_text(&text, false);
+        assert_eq!(v.diff.hunks.len(), 2, "two blocks of changes");
+        let rows = draw(&mut v, 100, DiffLayout::Unified).join("\n");
+        assert!(!rows.contains("unchanged line"));
+        assert!(rows.contains("line 1"), "the file starts at its first line");
+        v.next_hunk();
+        assert_eq!(v.hunk, 1);
+        assert!(
+            draw(&mut v, 100, DiffLayout::Unified)
+                .join("\n")
+                .contains("new 25"),
+            "n jumps to the next change"
+        );
+    }
+
+    #[test]
+    fn the_title_label_never_overlaps_a_long_title() {
+        let mut v = DiffView::default();
+        v.set_text(FOLDED, false);
+        let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let opts = ViewOpts {
+            layout: DiffLayout::Unified,
+            unchanged: Unchanged::Full,
+            tab_width: 4,
+        };
+        let draw_with = |term: &mut Terminal<TestBackend>, v: &mut DiffView, title: &str| {
+            term.draw(|f| render(f, f.area(), v, Line::raw(title.to_string()), true, opts))
+                .unwrap();
+            screen(term)[0].clone()
+        };
+        let short = draw_with(&mut term, &mut v, " a.rs ");
+        assert!(short.contains("unified · full file"), "{short}");
+        let long_title = format!(" {} ", "very/long/path/".repeat(5));
+        let long = draw_with(&mut term, &mut v, &long_title);
+        assert!(long.contains("very/long/path/"));
+        assert!(
+            !long.contains("unified"),
+            "no room for a label next to this title: {long}"
         );
     }
 }

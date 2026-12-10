@@ -41,12 +41,63 @@ impl DiffLayout {
     }
 }
 
+/// What to do with the unchanged parts of a file in a diff.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Unchanged {
+    /// Show the changes with a few lines of context and fold everything else away.
+    #[default]
+    Fold,
+    /// Show the whole file with the changes marked.
+    Full,
+}
+
+impl Unchanged {
+    pub fn toggle(self) -> Unchanged {
+        match self {
+            Unchanged::Fold => Unchanged::Full,
+            Unchanged::Full => Unchanged::Fold,
+        }
+    }
+
+    /// Name of the choice in the settings list.
+    pub fn label(self) -> &'static str {
+        match self {
+            Unchanged::Fold => "Fold",
+            Unchanged::Full => "Show all",
+        }
+    }
+
+    /// Short description of the resulting view, for titles and messages.
+    pub fn view_label(self) -> &'static str {
+        match self {
+            Unchanged::Fold => "folded",
+            Unchanged::Full => "full file",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Unchanged::Fold => "fold",
+            Unchanged::Full => "full",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Unchanged> {
+        match s {
+            "fold" | "folded" => Some(Unchanged::Fold),
+            "full" | "all" => Some(Unchanged::Full),
+            _ => None,
+        }
+    }
+}
+
 pub const CONTEXT_CHOICES: [u8; 5] = [1, 3, 5, 8, 12];
 pub const TAB_CHOICES: [u8; 3] = [2, 4, 8];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub diff_layout: DiffLayout,
+    pub unchanged: Unchanged,
     pub ignore_whitespace: bool,
     pub context_lines: u8,
     pub tab_width: u8,
@@ -56,6 +107,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             diff_layout: DiffLayout::Unified,
+            unchanged: Unchanged::Fold,
             ignore_whitespace: false,
             context_lines: 3,
             tab_width: 4,
@@ -87,6 +139,11 @@ impl Settings {
                         s.diff_layout = l;
                     }
                 }
+                "unchanged_lines" => {
+                    if let Some(u) = Unchanged::parse(v) {
+                        s.unchanged = u;
+                    }
+                }
                 "ignore_whitespace" => s.ignore_whitespace = v == "true",
                 "context_lines" => {
                     if let Ok(n) = v.parse::<u8>() {
@@ -108,10 +165,12 @@ impl Settings {
         format!(
             "# cGit settings (edited from the Settings tab)\n\
              diff_layout = {}\n\
+             unchanged_lines = {}\n\
              ignore_whitespace = {}\n\
              context_lines = {}\n\
              tab_width = {}\n",
             self.diff_layout.key(),
+            self.unchanged.key(),
             self.ignore_whitespace,
             self.context_lines,
             self.tab_width
@@ -152,6 +211,7 @@ mod tests {
     fn round_trips_through_text() {
         let s = Settings {
             diff_layout: DiffLayout::SideBySide,
+            unchanged: Unchanged::Full,
             ignore_whitespace: true,
             context_lines: 8,
             tab_width: 2,
@@ -162,9 +222,10 @@ mod tests {
     #[test]
     fn tolerates_junk_and_clamps_values() {
         let s = Settings::parse(
-            "# comment\n\nnonsense\ndiff_layout = diagonal\ncontext_lines = 250\ntab_width = 0\nunknown = 1\nignore_whitespace = true\n",
+            "# comment\n\nnonsense\ndiff_layout = diagonal\nunchanged_lines = maybe\ncontext_lines = 250\ntab_width = 0\nunknown = 1\nignore_whitespace = true\n",
         );
         assert_eq!(s.diff_layout, DiffLayout::Unified);
+        assert_eq!(s.unchanged, Unchanged::Fold);
         assert_eq!(s.context_lines, 20);
         assert_eq!(s.tab_width, 1);
         assert!(s.ignore_whitespace);

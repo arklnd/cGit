@@ -220,7 +220,8 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("e", "edit"),
             ("R", "rename"),
             ("d", "remove"),
-            ("w", "diff layout"),
+            ("w", "layout"),
+            ("z", "fold"),
         ],
         Tab::Conflicts => match app.conflicts.focus {
             conflicts::Focus::List => vec![
@@ -243,7 +244,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
     if !doc_focus {
         h.push(("b", "branches"));
     }
-    h.extend([("f/p/P", "sync"), ("?", "help")]);
+    h.extend([("f/p/P", "sync"), ("?", "help"), ("w/z", "diff view")]);
     h
 }
 
@@ -481,5 +482,37 @@ mod settings_screens {
         app.set_tab(Tab::Changes);
         app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
         println!("===== SIDE BY SIDE\n{}", render(&mut app, 130, 18));
+    }
+}
+
+#[cfg(test)]
+mod fold_screens {
+    use super::tests::render;
+    use super::*;
+    use crate::git::testutil::TestRepo;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    #[ignore = "prints screens for eyeballing: cargo test fold_screens -- --ignored --nocapture"]
+    fn dump_fold_screens() {
+        let r = TestRepo::new();
+        let base: Vec<String> = (1..=40)
+            .map(|i| format!("    let step_{i} = run({i});"))
+            .collect();
+        r.commit_file("src/job.rs", &(base.join("\n") + "\n"), "init");
+        let mut edited = base.clone();
+        edited[5] = "    let step_6 = run_checked(6);".into();
+        edited[30] = "    let step_31 = run_checked(31);".into();
+        r.write("src/job.rs", &(edited.join("\n") + "\n"));
+        let mut app = App::new(r.git.clone());
+        println!("===== FOLDED (default)\n{}", render(&mut app, 110, 22));
+        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        println!("===== FULL FILE\n{}", render(&mut app, 110, 22));
+        app.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        println!(
+            "===== FULL FILE, 2nd change block selected with n\n{}",
+            render(&mut app, 110, 22)
+        );
     }
 }

@@ -392,6 +392,10 @@ fn hunk_action(app: &mut App, discard: bool) {
         app.flash_err("Turn off 'Ignore whitespace' in Settings to stage or discard single hunks");
         return;
     }
+    if app.changes.diff.diff.truncated {
+        app.flash_err("This diff was cut off at 40,000 lines, so hunks cannot be staged safely");
+        return;
+    }
     let Some(item) = selected(app) else { return };
     let Some(patch) = app.changes.diff.selected_patch() else {
         app.flash_info("No hunk selected");

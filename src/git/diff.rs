@@ -493,13 +493,13 @@ index 111..222 100644
         assert!(full.hunks[1].synthetic);
 
         for i in 0..3 {
-            r.git.unstage_all(true).unwrap();
+            r.sh(&["reset", "-q"]);
             r.git
                 .apply_patch(&theirs.hunk_patch(i).unwrap(), true, false)
                 .unwrap();
             let expected = r.git.run(["diff", "--cached"]).unwrap();
 
-            r.git.unstage_all(true).unwrap();
+            r.sh(&["reset", "-q"]);
             r.git
                 .apply_patch(&full.hunk_patch(i).unwrap(), true, false)
                 .unwrap();

@@ -437,15 +437,15 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("j k / ↑ ↓", "select file       PgUp/PgDn  scroll the diff"),
             (
                 "Space",
-                "stage / unstage file    a  stage all    u  unstage all",
+                "stage / unstage file    a  stage all files    u  unstage all files",
             ),
             (
                 "Enter / l",
-                "focus diff: j/k scroll, n/N hunk, Space stage hunk, d discard hunk",
+                "focus diff: j/k scroll, n/N hunk, Space stage hunk, a / u stage / unstage the whole file, d discard hunk",
             ),
             (
                 "c",
-                "commit...   (Ctrl+S in the box to commit, Ctrl+T amend)",
+                "commit...   (offers to stage everything if nothing is staged; Ctrl+S commits, Ctrl+T amends)",
             ),
             ("A", "amend last commit"),
             ("d / D", "discard file / discard everything"),

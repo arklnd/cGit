@@ -166,7 +166,8 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
         Tab::Changes => match app.changes.focus {
             changes::Focus::List => vec![
                 ("Space", "stage"),
-                ("a", "all"),
+                ("a", "stage all"),
+                ("u", "unstage all"),
                 ("c", "commit"),
                 ("Enter", "diff"),
                 ("d", "discard"),
@@ -176,6 +177,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("j/k", "scroll"),
                 ("n/N", "hunk"),
                 ("Space", "stage hunk"),
+                ("a/u", "whole file"),
                 ("d", "discard hunk"),
                 ("Esc", "back"),
             ],

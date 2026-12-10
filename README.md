@@ -16,7 +16,7 @@ Requires `git` on your `PATH`. Press `?` inside the app for the key reference.
 
 | Tab | What it does |
 |---|---|
-| **1 Changes** | Staged / unstaged / conflicted files with a live diff. Stage files **or single hunks**, discard, stash, commit (with amend), open a file in `$VISUAL`/`$EDITOR`. Refreshes by itself when files change on disk. |
+| **1 Changes** | Staged / unstaged / conflicted files with a live diff. Stage or unstage files, **single hunks, or everything at once**; discard, stash, commit (with amend), open a file in `$VISUAL`/`$EDITOR`. Refreshes by itself when files change on disk. |
 | **2 History** | Commit graph drawn as a tree (`●` commits, `◆` merges, `◉` HEAD) with branch/tag/remote badges. Commit details, per-file diffs with `+/−` counts, zoom mode, search, all-branches vs current-branch scope, lazy loading of older commits. Checkout, branch here, tag, cherry-pick, revert, reset (soft/mixed/hard), copy hash. |
 | **3 Branches** | Local, remote and tag lists with ahead/behind, what is unique to each side, switch, create, rename, delete (local, remote, tag), merge (ff / no-ff / squash), rebase. |
 | **4 Stashes** | List, preview the diff, new stash (includes untracked files), apply, pop, drop, branch from stash. |
@@ -42,9 +42,9 @@ Global: `1`-`6` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` 
 |---|---|---|---|
 | `j` `k` | select file | `j` `k` `g` `G` | move |
 | `Space` | stage / unstage | `Tab` | graph → files → diff |
-| `a` / `u` | stage all / unstage all | `Enter` | zoom detail panel |
+| `a` / `u` | stage all / unstage all files (in the diff: this whole file) | `Enter` | zoom detail panel |
 | `Enter` | focus diff (`n` `N` hunk, `Space` stage hunk, `d` discard hunk) | `/` `n` `N` | search / next / previous |
-| `c` / `A` | commit / amend (`Ctrl+S` to commit) | `a` | all branches ⇄ current |
+| `c` / `A` | commit / amend (`c` offers to stage everything if nothing is staged; `Ctrl+S` commits) | `a` | all branches ⇄ current |
 | `d` / `D` | discard file / everything | `c` `B` `t` | checkout / new branch / tag |
 | `s` | stash | `C` `v` `R` | cherry-pick / revert / reset |
 | `e` | open in editor | `y` | copy hash (OSC 52) |
@@ -80,6 +80,12 @@ identity settings and keeps your commit message for when you are back.
 * **Identity and remotes are plain `git config` / `git remote` calls**, so nothing is stored
   outside git. Display options live in their own small file:
   `$CGIT_CONFIG`, else `$XDG_CONFIG_HOME/cgit/settings.conf`, else `~/.config/cgit/settings.conf`.
+* **Stage all / unstage all are conflict-safe.** They act on an explicit list of files rather than
+  running `git add -A` / `git reset`. `git add -A` would mark conflicted files as resolved with the
+  conflict markers still inside, and a plain `git reset` during a merge throws the merge state
+  away. Conflicted files are left alone (and the message says so), staged renames are unstaged
+  as a whole, and thousands of files, odd names like `a[1]*.txt` and repositories without a first
+  commit all work.
 * **Fold or whole file (`z`).** Folded (the default) shows each change with a few lines of
   context and a marker such as `⋯ 18 unchanged lines hidden` where lines were left out. *Show
   all* asks git for the entire file with the changes marked. Because git then returns one giant

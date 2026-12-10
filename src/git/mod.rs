@@ -21,6 +21,11 @@ use anyhow::{Context, Result, bail};
 
 pub use model::*;
 
+/// NUL separated paths for `--pathspec-from-file=- --pathspec-file-nul`.
+fn pathspec_input(paths: &[String]) -> String {
+    paths.iter().flat_map(|p| [p.as_str(), "\0"]).collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct Git {
     pub root: PathBuf,
@@ -279,25 +284,61 @@ impl Git {
         self.run(["add", "--", path]).map(|_| ())
     }
 
-    pub fn unstage(&self, path: &str, has_head: bool) -> Result<()> {
-        if has_head {
-            self.run(["restore", "--staged", "--", path]).map(|_| ())
-        } else {
-            self.run(["rm", "--cached", "-r", "-q", "--", path])
-                .map(|_| ())
+    /// Stage exactly these paths (modified, deleted and untracked alike).
+    ///
+    /// Deliberately not `git add -A`: that would also mark conflicted files as resolved while
+    /// their conflict markers are still inside.
+    pub fn stage_paths(&self, paths: &[String]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
         }
+        self.run_stdin(
+            [
+                "--literal-pathspecs",
+                "add",
+                "-A",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            &pathspec_input(paths),
+        )
+        .map(|_| ())
     }
 
-    pub fn stage_all(&self) -> Result<()> {
-        self.run(["add", "-A"]).map(|_| ())
-    }
-
-    pub fn unstage_all(&self, has_head: bool) -> Result<()> {
-        if has_head {
-            self.run(["reset", "-q"]).map(|_| ())
-        } else {
-            self.run(["rm", "--cached", "-r", "-q", "."]).map(|_| ())
+    /// Unstage exactly these paths, leaving the work tree alone.
+    ///
+    /// Deliberately not a plain `git reset`: during a merge that discards the merge state.
+    pub fn unstage_paths(&self, paths: &[String], has_head: bool) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
         }
+        let input = pathspec_input(paths);
+        if has_head {
+            self.run_stdin(
+                [
+                    "--literal-pathspecs",
+                    "restore",
+                    "--staged",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ],
+                &input,
+            )
+        } else {
+            self.run_stdin(
+                [
+                    "--literal-pathspecs",
+                    "rm",
+                    "--cached",
+                    "-r",
+                    "-q",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ],
+                &input,
+            )
+        }
+        .map(|_| ())
     }
 
     pub fn apply_patch(&self, patch: &str, cached: bool, reverse: bool) -> Result<()> {

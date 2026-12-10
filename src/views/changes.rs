@@ -198,12 +198,10 @@ fn list_key(app: &mut App, key: KeyEvent) -> bool {
             }
         }
         KeyCode::Char('a') => {
-            let r = app.git.stage_all();
-            after_change(app, r, "Staged everything");
+            stage_all(app);
         }
         KeyCode::Char('u') => {
-            let r = app.git.unstage_all(app.status.branch.oid.is_some());
-            after_change(app, r, "Unstaged everything");
+            unstage_all(app);
         }
         KeyCode::Char('c') => app.open_commit(false),
         KeyCode::Char('A') => app.open_commit(true),
@@ -242,16 +240,121 @@ fn diff_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Char('N') => diff.prev_hunk(),
         KeyCode::Char(' ') => hunk_action(app, false),
         KeyCode::Char('d') => hunk_action(app, true),
+        KeyCode::Char('a') => stage_whole_file(app),
+        KeyCode::Char('u') => unstage_whole_file(app),
         _ => return false,
     }
     true
 }
 
-fn after_change(app: &mut App, res: anyhow::Result<()>, ok_msg: &str) {
-    match res {
+fn plural(n: usize) -> String {
+    format!("{n} file{}", if n == 1 { "" } else { "s" })
+}
+
+/// "Staged 3 files", plus a note when conflicted files were deliberately left alone.
+fn summary(verb: &str, n: usize, conflicts: usize) -> String {
+    let mut msg = format!("{verb} {}", plural(n));
+    if conflicts > 0 {
+        msg.push_str(&format!(
+            " · {} left alone (resolve in the Conflicts tab)",
+            if conflicts == 1 {
+                "1 conflicted file".to_string()
+            } else {
+                format!("{conflicts} conflicted files")
+            }
+        ));
+    }
+    msg
+}
+
+/// Stage every file with unstaged changes, including untracked ones. Conflicted files are
+/// skipped: they must be resolved first, staging them would hide their conflict markers.
+/// Returns true when something was staged.
+pub fn stage_all(app: &mut App) -> bool {
+    let conflicts = app.status.conflict_count();
+    let paths: Vec<String> = app
+        .status
+        .entries
+        .iter()
+        .filter(|e| e.has_unstaged())
+        .map(|e| e.path.clone())
+        .collect();
+    if paths.is_empty() {
+        let msg = if conflicts > 0 {
+            "Nothing to stage except conflicted files - resolve those in the Conflicts tab"
+        } else {
+            "Nothing to stage"
+        };
+        app.flash_info(msg);
+        return false;
+    }
+    match app.git.stage_paths(&paths) {
         Ok(()) => {
             app.refresh_status();
-            app.flash_ok(ok_msg);
+            app.flash_ok(summary("Staged", paths.len(), conflicts));
+            true
+        }
+        Err(e) => {
+            app.error_popup("Could not stage the files", e);
+            false
+        }
+    }
+}
+
+/// Unstage everything that is staged, leaving the work tree (and any merge state) alone.
+pub fn unstage_all(app: &mut App) -> bool {
+    let conflicts = app.status.conflict_count();
+    let staged: Vec<_> = app
+        .status
+        .entries
+        .iter()
+        .filter(|e| e.has_staged())
+        .collect();
+    if staged.is_empty() {
+        app.flash_info("Nothing is staged");
+        return false;
+    }
+    let count = staged.len();
+    // a staged rename is a deletion of the old path plus an addition of the new one
+    let paths: Vec<String> = staged
+        .iter()
+        .flat_map(|e| std::iter::once(e.path.clone()).chain(e.orig_path.clone()))
+        .collect();
+    match app
+        .git
+        .unstage_paths(&paths, app.status.branch.oid.is_some())
+    {
+        Ok(()) => {
+            app.refresh_status();
+            app.flash_ok(summary("Unstaged", count, conflicts));
+            true
+        }
+        Err(e) => {
+            app.error_popup("Could not unstage the files", e);
+            false
+        }
+    }
+}
+
+fn stage_item(app: &mut App, item: &Item) {
+    match app.git.stage_paths(std::slice::from_ref(&item.path)) {
+        Ok(()) => {
+            app.refresh_status();
+        }
+        Err(e) => app.error_popup("Git error", e),
+    }
+}
+
+fn unstage_item(app: &mut App, item: &Item) {
+    let paths: Vec<String> = std::iter::once(item.path.clone())
+        .chain(item.orig.clone())
+        .collect();
+    match app
+        .git
+        .unstage_paths(&paths, app.status.branch.oid.is_some())
+    {
+        Ok(()) => {
+            app.refresh_status();
         }
         Err(e) => app.error_popup("Git error", e),
     }
@@ -259,26 +362,36 @@ fn after_change(app: &mut App, res: anyhow::Result<()>, ok_msg: &str) {
 
 fn toggle_stage(app: &mut App) {
     let Some(item) = selected(app) else { return };
-    let has_head = app.status.branch.oid.is_some();
-    let res = match item.section {
-        Section::Unstaged => app.git.stage(&item.path),
+    match item.section {
+        Section::Unstaged => stage_item(app, &item),
+        Section::Staged => unstage_item(app, &item),
+        Section::Conflicts => app.set_tab(Tab::Conflicts),
+    }
+}
+
+/// `a` while looking at a diff: stage all remaining hunks of this file.
+fn stage_whole_file(app: &mut App) {
+    let Some(item) = selected(app) else { return };
+    match item.section {
+        Section::Unstaged => {
+            stage_item(app, &item);
+            app.flash_ok(format!("Staged all of {}", item.path));
+        }
+        Section::Staged => app.flash_info("Already staged - press u to unstage all of it"),
+        Section::Conflicts => app.flash_err("Resolve conflicts in the Conflicts tab first"),
+    }
+}
+
+/// `u` while looking at a diff: unstage every staged hunk of this file.
+fn unstage_whole_file(app: &mut App) {
+    let Some(item) = selected(app) else { return };
+    match item.section {
         Section::Staged => {
-            let mut r = app.git.unstage(&item.path, has_head);
-            if let (Ok(()), Some(o)) = (&r, &item.orig) {
-                r = app.git.unstage(o, has_head);
-            }
-            r
+            unstage_item(app, &item);
+            app.flash_ok(format!("Unstaged all of {}", item.path));
         }
-        Section::Conflicts => {
-            app.set_tab(Tab::Conflicts);
-            return;
-        }
-    };
-    match res {
-        Ok(()) => {
-            app.refresh_status();
-        }
-        Err(e) => app.error_popup("Git error", e),
+        Section::Unstaged => app.flash_info("Not staged - press a to stage all of it"),
+        Section::Conflicts => app.flash_err("Resolve conflicts in the Conflicts tab first"),
     }
 }
 
@@ -496,10 +609,22 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect) {
                 Section::Staged => theme::OK,
                 Section::Unstaged => theme::WARN,
             };
-            rows.push(ListItem::new(Line::from(vec![Span::styled(
-                format!("▾ {} ({})", it.section.label(), count(it.section)),
+            let left = format!("▾ {} ({})", it.section.label(), count(it.section));
+            let hint = match it.section {
+                Section::Staged => "u unstage all",
+                Section::Unstaged => "a stage all",
+                Section::Conflicts => "",
+            };
+            let mut spans = vec![Span::styled(
+                left.clone(),
                 Style::new().fg(color).add_modifier(Modifier::BOLD),
-            )])));
+            )];
+            let room = (inner.width as usize).saturating_sub(width(&left) + width(hint) + 1);
+            if !hint.is_empty() && room >= 2 {
+                spans.push(Span::raw(" ".repeat(room)));
+                spans.push(Span::styled(hint, theme::muted()));
+            }
+            rows.push(ListItem::new(Line::from(spans)));
         }
         if i == st.selected {
             sel_row = Some(rows.len());
@@ -669,5 +794,358 @@ mod tests {
         assert!(app.popup.is_none());
         let content = std::fs::read_to_string(r.dir.path().join("a.txt")).unwrap();
         assert!(content.contains("\n2\n"));
+    }
+
+    // ---- stage all / unstage all ------------------------------------------------------
+
+    fn tap(app: &mut App, c: char) {
+        app.on_key(press(c));
+    }
+
+    fn flash_text(app: &App) -> String {
+        app.flash
+            .as_ref()
+            .map(|f| f.text.clone())
+            .unwrap_or_default()
+    }
+
+    fn render(app: &mut App, w: u16, h: u16) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn stage_all_and_unstage_all_cover_every_kind_of_change() {
+        let r = TestRepo::new();
+        r.commit_file("keep.txt", "k\n", "init");
+        r.commit_file("gone.txt", "g\n", "second");
+        r.commit_file("old name.txt", "same content\n", "third");
+        r.commit_file("edit.txt", "1\n", "fourth");
+        r.write("edit.txt", "2\n"); // modified
+        std::fs::remove_file(r.dir.path().join("gone.txt")).unwrap(); // deleted
+        r.write("new dir/brand new.txt", "n\n"); // untracked, with spaces
+        r.write("glob[1]*.txt", "star\n"); // names that look like patterns
+        r.write("ünïcode.txt", "u\n");
+        let mut app = App::new(r.git.clone());
+        assert_eq!(app.status.unstaged_count(), 5);
+
+        tap(&mut app, 'a');
+        assert_eq!(app.status.staged_count(), 5);
+        assert_eq!(app.status.unstaged_count(), 0);
+        assert_eq!(flash_text(&app), "Staged 5 files");
+        let staged = r.git.run(["diff", "--cached", "--name-status"]).unwrap();
+        for needle in [
+            "M\tedit.txt",
+            "D\tgone.txt",
+            "A\tnew dir/brand new.txt",
+            "A\tglob[1]*.txt",
+            "A\tünïcode.txt",
+        ] {
+            assert!(staged.contains(needle), "{needle} missing in\n{staged}");
+        }
+
+        tap(&mut app, 'u');
+        assert_eq!(app.status.staged_count(), 0);
+        assert_eq!(app.status.unstaged_count(), 5);
+        assert_eq!(flash_text(&app), "Unstaged 5 files");
+        assert!(
+            r.dir.path().join("glob[1]*.txt").exists(),
+            "work tree untouched"
+        );
+    }
+
+    #[test]
+    fn a_staged_rename_is_unstaged_completely() {
+        let r = TestRepo::new();
+        r.commit_file(
+            "before.txt",
+            "content that is long enough to be detected as a rename\n",
+            "init",
+        );
+        r.sh(&["mv", "before.txt", "after.txt"]);
+        let mut app = App::new(r.git.clone());
+        assert!(app.status.entries.iter().any(|e| e.orig_path.is_some()));
+        tap(&mut app, 'u');
+        assert_eq!(
+            r.git
+                .run(["diff", "--cached", "--name-status"])
+                .unwrap()
+                .trim(),
+            ""
+        );
+        assert!(r.dir.path().join("after.txt").exists());
+        assert!(!r.dir.path().join("before.txt").exists());
+    }
+
+    #[test]
+    fn works_before_the_first_commit() {
+        let r = TestRepo::new();
+        r.write("a.txt", "a\n");
+        r.write("b/c.txt", "c\n");
+        let mut app = App::new(r.git.clone());
+        tap(&mut app, 'a');
+        assert_eq!(app.status.staged_count(), 2);
+        tap(&mut app, 'u');
+        assert_eq!(app.status.staged_count(), 0);
+        assert_eq!(app.status.unstaged_count(), 2);
+    }
+
+    #[test]
+    fn nothing_to_do_says_so() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "a\n", "init");
+        let mut app = App::new(r.git.clone());
+        tap(&mut app, 'a');
+        assert_eq!(flash_text(&app), "Nothing to stage");
+        tap(&mut app, 'u');
+        assert_eq!(flash_text(&app), "Nothing is staged");
+    }
+
+    /// A merge with one conflicted file, one clean change and one new file.
+    fn merge_in_progress() -> (TestRepo, App) {
+        let r = TestRepo::new();
+        r.commit_file("f.txt", "a\nb\nc\n", "base");
+        r.commit_file("other.txt", "x\n", "other");
+        r.sh(&["switch", "-q", "-c", "feat"]);
+        r.commit_file("f.txt", "a\nB-feat\nc\n", "feat");
+        r.sh(&["switch", "-q", "main"]);
+        r.commit_file("f.txt", "a\nB-main\nc\n", "main");
+        let out = r
+            .git
+            .exec(["merge", "--no-edit", "feat"], None, false)
+            .unwrap();
+        assert!(!out.success);
+        r.write("other.txt", "changed\n");
+        r.write("new.txt", "new\n");
+        let app = App::new(r.git.clone());
+        (r, app)
+    }
+
+    #[test]
+    fn stage_all_leaves_conflicted_files_alone() {
+        let (r, mut app) = merge_in_progress();
+        app.set_tab(Tab::Changes);
+        tap(&mut app, 'a');
+        let msg = flash_text(&app);
+        assert!(msg.starts_with("Staged 2 files"), "{msg}");
+        assert!(msg.contains("1 conflicted file left alone"), "{msg}");
+
+        let status = r.git.run(["status", "--porcelain"]).unwrap();
+        assert!(status.contains("UU f.txt"), "still unmerged:\n{status}");
+        assert!(status.contains("M  other.txt") && status.contains("A  new.txt"));
+        assert!(
+            std::fs::read_to_string(r.dir.path().join("f.txt"))
+                .unwrap()
+                .contains("<<<<<<<"),
+            "conflict markers are still there"
+        );
+        assert_eq!(app.status.conflict_count(), 1);
+    }
+
+    #[test]
+    fn unstage_all_keeps_the_merge_alive() {
+        let (r, mut app) = merge_in_progress();
+        app.set_tab(Tab::Changes);
+        tap(&mut app, 'a');
+        tap(&mut app, 'u');
+        assert_eq!(app.status.staged_count(), 0);
+        assert!(
+            r.git.git_dir.join("MERGE_HEAD").exists(),
+            "a plain `git reset` would have dropped this"
+        );
+        assert_eq!(app.repo_state, crate::git::RepoState::Merging);
+        assert_eq!(app.status.conflict_count(), 1);
+
+        // and the merge can still be finished as a real merge commit
+        app.set_tab(Tab::Conflicts);
+        tap(&mut app, 'l');
+        tap(&mut app, 'o');
+        tap(&mut app, 's');
+        tap(&mut app, 'C');
+        assert_eq!(
+            r.git
+                .run(["log", "-1", "--format=%p"])
+                .unwrap()
+                .split_whitespace()
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn stage_all_with_only_conflicts_explains_what_to_do() {
+        let r = TestRepo::new();
+        r.commit_file("f.txt", "a\nb\n", "base");
+        r.sh(&["switch", "-q", "-c", "feat"]);
+        r.commit_file("f.txt", "a\nB1\n", "feat");
+        r.sh(&["switch", "-q", "main"]);
+        r.commit_file("f.txt", "a\nB2\n", "main");
+        r.git
+            .exec(["merge", "--no-edit", "feat"], None, false)
+            .unwrap();
+        let mut app = App::new(r.git.clone());
+        app.set_tab(Tab::Changes);
+        tap(&mut app, 'a');
+        assert!(flash_text(&app).contains("Conflicts tab"));
+        assert_eq!(app.status.conflict_count(), 1);
+    }
+
+    #[test]
+    fn a_thousand_files_are_staged_in_one_go() {
+        let r = TestRepo::new();
+        r.commit_file("seed.txt", "s\n", "init");
+        for i in 0..1000 {
+            r.write(&format!("many/file with spaces {i:04}.txt"), "x\n");
+        }
+        let mut app = App::new(r.git.clone());
+        assert_eq!(app.status.unstaged_count(), 1000);
+        tap(&mut app, 'a');
+        assert_eq!(app.status.staged_count(), 1000);
+        assert_eq!(flash_text(&app), "Staged 1000 files");
+        tap(&mut app, 'u');
+        assert_eq!(app.status.staged_count(), 0);
+    }
+
+    #[test]
+    fn a_and_u_in_the_diff_act_on_the_whole_file() {
+        let r = TestRepo::new();
+        let base: Vec<String> = (1..=60).map(|i| format!("line {i}")).collect();
+        r.commit_file("a.txt", &(base.join("\n") + "\n"), "init");
+        let mut edited = base.clone();
+        for n in [5, 30, 55] {
+            edited[n - 1] = format!("CHANGED {n}");
+        }
+        r.write("a.txt", &(edited.join("\n") + "\n"));
+        let mut app = App::new(r.git.clone());
+        tap(&mut app, 'l'); // into the diff
+        tap(&mut app, ' '); // stage hunk 1 only
+        assert_eq!(
+            r.git
+                .run(["diff", "--cached"])
+                .unwrap()
+                .matches("CHANGED")
+                .count(),
+            1
+        );
+
+        // the file is now in both sections; go to its unstaged entry and take the rest
+        let unstaged = app
+            .changes
+            .items
+            .iter()
+            .position(|i| i.section == Section::Unstaged)
+            .unwrap();
+        app.changes.selected = unstaged;
+        app.sync();
+        tap(&mut app, 'a');
+        assert_eq!(
+            r.git
+                .run(["diff", "--cached"])
+                .unwrap()
+                .matches("CHANGED")
+                .count(),
+            3
+        );
+        assert_eq!(r.git.run(["diff"]).unwrap().trim(), "");
+        assert_eq!(flash_text(&app), "Staged all of a.txt");
+
+        // now the same file is only staged: `a` says so, `u` takes it all back
+        app.sync();
+        tap(&mut app, 'a');
+        assert!(flash_text(&app).starts_with("Already staged"));
+        tap(&mut app, 'u');
+        assert_eq!(r.git.run(["diff", "--cached"]).unwrap().trim(), "");
+        assert_eq!(r.git.run(["diff"]).unwrap().matches("CHANGED").count(), 3);
+        assert!(flash_text(&app).starts_with("Unstaged all of"));
+    }
+
+    #[test]
+    fn commit_with_nothing_staged_offers_to_stage_everything() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "init");
+        r.write("a.txt", "2\n");
+        r.write("b.txt", "b\n");
+        let mut app = App::new(r.git.clone());
+
+        tap(&mut app, 'c');
+        match &app.popup {
+            Some(Popup::Confirm(c)) => {
+                assert!(c.title.contains("Nothing is staged"));
+                assert!(c.message.contains("Stage all 2 changed files"));
+            }
+            _ => panic!("expected the stage-everything offer"),
+        }
+        // declining changes nothing
+        tap(&mut app, 'n');
+        assert!(app.popup.is_none());
+        assert_eq!(app.status.staged_count(), 0);
+
+        tap(&mut app, 'c');
+        tap(&mut app, 'y');
+        assert_eq!(app.status.staged_count(), 2, "everything was staged");
+        match &app.popup {
+            Some(Popup::Commit(c)) => assert_eq!(c.staged, 2),
+            _ => panic!("the commit box opens right after"),
+        }
+        app.exec(Action::Commit {
+            message: "all in one".into(),
+            amend: false,
+        });
+        assert!(app.status.is_clean());
+        assert_eq!(
+            r.git.run(["log", "-1", "--format=%s"]).unwrap().trim(),
+            "all in one"
+        );
+    }
+
+    #[test]
+    fn committing_a_clean_tree_just_says_so() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "init");
+        let mut app = App::new(r.git.clone());
+        tap(&mut app, 'c');
+        assert!(app.popup.is_none());
+        assert!(flash_text(&app).contains("working tree is clean"));
+    }
+
+    #[test]
+    fn section_headers_advertise_the_bulk_keys() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "init");
+        r.write("a.txt", "2\n");
+        r.write("b.txt", "b\n");
+        let mut app = App::new(r.git.clone());
+        let header = |screen: &str, title: &str| -> String {
+            screen
+                .lines()
+                .find(|l| l.contains(title))
+                .unwrap_or_else(|| panic!("no {title:?} header in:\n{screen}"))
+                .to_string()
+        };
+        // only look at the list pane: the status bar below always lists the keys
+        let screen = render(&mut app, 120, 20);
+        let changes = header(&screen, "▾ Changes (2)");
+        assert!(changes.contains("a stage all"), "{changes}");
+        assert!(
+            !screen.contains("▾ Staged changes"),
+            "no staged section yet"
+        );
+
+        tap(&mut app, ' '); // stage one file: the staged section appears with its own hint
+        let screen = render(&mut app, 120, 20);
+        assert!(header(&screen, "▾ Staged changes (1)").contains("u unstage all"));
+        assert!(header(&screen, "▾ Changes (1)").contains("a stage all"));
     }
 }

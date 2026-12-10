@@ -465,15 +465,27 @@ impl App {
             self.flash_err("Resolve all conflicts before committing (Conflicts tab)");
             return;
         }
-        if !amend && self.status.staged_count() == 0 {
-            if self.repo_state == RepoState::Merging {
-                // concluding a merge with nothing else staged is fine
+        // concluding a merge with nothing else staged is fine
+        if !amend && self.status.staged_count() == 0 && self.repo_state != RepoState::Merging {
+            let n = self.status.unstaged_count();
+            if n == 0 {
+                self.flash_info("Nothing to commit - the working tree is clean");
             } else {
-                self.flash_err(
-                    "Nothing staged - press Space to stage a file or 'a' to stage everything",
-                );
-                return;
+                // the usual reason to press `c` here: just commit everything I changed
+                self.popup = Some(Popup::Confirm(ConfirmPopup::new(
+                    "Nothing is staged",
+                    format!(
+                        "Stage all {n} changed file{} and commit them?\n\nOr cancel and pick files with Space.",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                    Action::Custom(Box::new(|app: &mut App| {
+                        if views::changes::stage_all(app) {
+                            app.open_commit(false);
+                        }
+                    })),
+                )));
             }
+            return;
         }
         let branch = self
             .status

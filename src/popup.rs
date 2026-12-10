@@ -7,6 +7,8 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use crate::action::Action;
 use crate::editor::Editor;
+use crate::hits::{Hit, Hits, Pane};
+use crate::listview::draw_scrollbar;
 use crate::switcher::Switcher;
 use crate::theme;
 use crate::util::width;
@@ -40,15 +42,49 @@ impl Popup {
         }
     }
 
-    pub fn render(&mut self, f: &mut Frame, area: Rect) {
+    /// A left click on row `idx` of this popup's list.
+    pub fn click_row(&mut self, idx: usize) -> Outcome {
         match self {
-            Popup::Input(p) => p.render(f, area),
-            Popup::Confirm(p) => p.render(f, area),
-            Popup::Menu(p) => p.render(f, area),
-            Popup::Message(p) => p.render(f, area),
-            Popup::Help(p) => p.render(f, area),
-            Popup::Commit(p) => p.render(f, area),
-            Popup::Switcher(p) => p.render(f, area),
+            Popup::Switcher(p) => p.click_row(idx),
+            Popup::Menu(p) if idx < p.items.len() => {
+                p.selected = idx;
+                p.choose()
+            }
+            _ => Outcome::Stay,
+        }
+    }
+
+    /// Mouse wheel over the popup.
+    pub fn wheel(&mut self, delta: isize) {
+        match self {
+            Popup::Switcher(p) => p.wheel(delta),
+            Popup::Help(p) => p.scroll = (p.scroll as isize + delta).max(0) as u16,
+            Popup::Message(p) => p.scroll = (p.scroll as isize + delta).max(0) as u16,
+            Popup::Menu(p) => {
+                p.selected = (p.selected as isize + delta.signum())
+                    .clamp(0, p.items.len() as isize - 1) as usize
+            }
+            _ => {}
+        }
+    }
+
+    /// May a click outside the popup dismiss it? Not for popups that hold typed text.
+    pub fn closes_on_outside_click(&self) -> bool {
+        matches!(
+            self,
+            Popup::Switcher(_) | Popup::Menu(_) | Popup::Help(_) | Popup::Message(_)
+        )
+    }
+
+    pub fn render(&mut self, f: &mut Frame, area: Rect, hits: &mut Hits) {
+        match self {
+            Popup::Input(p) => p.render(f, area, hits),
+            Popup::Confirm(p) => p.render(f, area, hits),
+            Popup::Menu(p) => p.render(f, area, hits),
+            Popup::Message(p) => p.render(f, area, hits),
+            Popup::Help(p) => p.render(f, area, hits),
+            Popup::Commit(p) => p.render(f, area, hits),
+            Popup::Switcher(p) => p.render(f, area, hits),
         }
     }
 }
@@ -127,11 +163,12 @@ impl InputPopup {
         }
     }
 
-    fn render(&mut self, f: &mut Frame, area: Rect) {
+    fn render(&mut self, f: &mut Frame, area: Rect, hits: &mut Hits) {
         let w = area.width.min(70);
         let h = if self.hint.is_empty() { 4 } else { 5 };
         let popup = area.centered(Constraint::Length(w), Constraint::Length(h));
         f.render_widget(Clear, popup);
+        hits.add(popup, Hit::Area(Pane::Dialog));
         let block = frame_block(&self.title, theme::ACCENT);
         let inner = block.inner(popup);
         f.render_widget(block, popup);
@@ -208,12 +245,13 @@ impl ConfirmPopup {
         }
     }
 
-    fn render(&mut self, f: &mut Frame, area: Rect) {
+    fn render(&mut self, f: &mut Frame, area: Rect, hits: &mut Hits) {
         let w = area.width.min(66);
         let text_h = wrapped_height(&self.message, w.saturating_sub(4) as usize) as u16;
         let h = (text_h + 4).min(area.height);
         let popup = area.centered(Constraint::Length(w), Constraint::Length(h));
         f.render_widget(Clear, popup);
+        hits.add(popup, Hit::Area(Pane::Dialog));
         let color = if self.danger { theme::ERR } else { theme::WARN };
         let block = frame_block(&self.title, color);
         let inner = block.inner(popup);
@@ -289,7 +327,7 @@ impl MenuPopup {
         }
     }
 
-    fn render(&mut self, f: &mut Frame, area: Rect) {
+    fn render(&mut self, f: &mut Frame, area: Rect, hits: &mut Hits) {
         let inner_w = self
             .items
             .iter()
@@ -301,6 +339,7 @@ impl MenuPopup {
         let h = (self.items.len() as u16 + 4).min(area.height);
         let popup = area.centered(Constraint::Length(w), Constraint::Length(h));
         f.render_widget(Clear, popup);
+        hits.add(popup, Hit::Area(Pane::Menu));
         let block = frame_block(&self.title, theme::ACCENT);
         let inner = block.inner(popup);
         f.render_widget(block, popup);
@@ -322,6 +361,12 @@ impl MenuPopup {
         let [body, footer] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
         f.render_widget(Paragraph::new(lines), body);
+        for i in 0..self.items.len().min(body.height as usize) {
+            hits.add(
+                Rect::new(body.x, body.y + i as u16, body.width, 1),
+                Hit::Row(Pane::Menu, i),
+            );
+        }
         f.render_widget(
             Paragraph::new(key_hint(&[("Enter", "select"), ("Esc", "cancel")])),
             footer,
@@ -363,7 +408,7 @@ impl MessagePopup {
         }
     }
 
-    fn render(&mut self, f: &mut Frame, area: Rect) {
+    fn render(&mut self, f: &mut Frame, area: Rect, hits: &mut Hits) {
         let w = area.width.min(100).max(20.min(area.width));
         let text_h = wrapped_height(&self.text, w.saturating_sub(4) as usize) as u16;
         let h = (text_h + 4)
@@ -371,6 +416,7 @@ impl MessagePopup {
             .max(5.min(area.height));
         let popup = area.centered(Constraint::Length(w), Constraint::Length(h));
         f.render_widget(Clear, popup);
+        hits.add(popup, Hit::Area(Pane::Message));
         let color = if self.error {
             theme::ERR
         } else {
@@ -393,6 +439,15 @@ impl MessagePopup {
                 body.width.saturating_sub(2),
                 body.height,
             ),
+        );
+        draw_scrollbar(
+            f,
+            hits,
+            Pane::Message,
+            popup,
+            text_h as usize,
+            body.height as usize,
+            self.scroll as usize,
         );
         f.render_widget(
             Paragraph::new(key_hint(&[("Esc/Enter", "close"), ("j/k", "scroll")])),
@@ -429,6 +484,31 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("O", "open another repository"),
             ("?", "this help"),
             ("q / Ctrl+C", "quit"),
+        ],
+    ),
+    (
+        "Mouse",
+        &[
+            (
+                "click",
+                "select a row, switch tab, focus a pane, pick a hunk in a diff",
+            ),
+            (
+                "double-click",
+                "stage a file · zoom a commit · switch branch · open a conflict file",
+            ),
+            (
+                "wheel",
+                "scroll the list or diff under the pointer (Shift+wheel: sideways)",
+            ),
+            (
+                "scrollbar",
+                "click or drag the bar on the right edge of any list or diff",
+            ),
+            (
+                "diff header",
+                "click `w unified` / `z folded` to change the global diff options",
+            ),
         ],
     ),
     (
@@ -586,22 +666,33 @@ impl HelpPopup {
         }
     }
 
-    fn render(&mut self, f: &mut Frame, area: Rect) {
+    fn render(&mut self, f: &mut Frame, area: Rect, hits: &mut Hits) {
         let popup = area.centered(
             Constraint::Length(area.width.min(104)),
             Constraint::Length(area.height.min(40)),
         );
         f.render_widget(Clear, popup);
+        hits.add(popup, Hit::Area(Pane::Help));
         let block = frame_block("cGit keys", theme::ACCENT);
         let inner = block.inner(popup);
         f.render_widget(block, popup);
         let [body, footer] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
         let lines = HelpPopup::lines();
+        let total_lines = lines.len();
         self.scroll = self
             .scroll
             .min((lines.len() as u16).saturating_sub(body.height));
         f.render_widget(Paragraph::new(lines).scroll((self.scroll, 0)), body);
+        draw_scrollbar(
+            f,
+            hits,
+            Pane::Help,
+            popup,
+            total_lines,
+            body.height as usize,
+            self.scroll as usize,
+        );
         f.render_widget(
             Paragraph::new(key_hint(&[("j/k PgUp/PgDn", "scroll"), ("Esc/?", "close")])),
             Rect::new(footer.x + 1, footer.y, footer.width.saturating_sub(1), 1),
@@ -686,12 +777,13 @@ impl CommitPopup {
         })
     }
 
-    fn render(&mut self, f: &mut Frame, area: Rect) {
+    fn render(&mut self, f: &mut Frame, area: Rect, hits: &mut Hits) {
         let popup = area.centered(
             Constraint::Length(area.width.min(90)),
             Constraint::Length(area.height.min(20)),
         );
         f.render_widget(Clear, popup);
+        hits.add(popup, Hit::Area(Pane::Dialog));
         let title = if self.amend {
             format!("Amend last commit on {}", self.branch)
         } else {

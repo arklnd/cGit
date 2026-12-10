@@ -561,6 +561,50 @@ pub mod testutil {
             TestRepo { dir, git, global }
         }
 
+        /// A repository with many commits, built with `git fast-import` so it is quick.
+        pub fn with_commits(commits: usize) -> TestRepo {
+            let r = TestRepo::new();
+            let mut script = String::new();
+            for i in 0..commits {
+                let msg = format!("commit number {i} with a reasonably long subject line");
+                let body = format!("content {i}\n").repeat(40);
+                script.push_str(&format!(
+                    "commit refs/heads/main\nmark :{m}\ncommitter T <t@t> {t} +0000\ndata {l}\n{msg}\n",
+                    m = i + 1,
+                    t = 1_700_000_000 + i * 60,
+                    l = msg.len()
+                ));
+                if i > 0 {
+                    script.push_str(&format!("from :{}\n", i));
+                }
+                for f in 0..6 {
+                    let name = format!("src/mod{}/file{}.rs", (i + f) % 20, f);
+                    script.push_str(&format!(
+                        "M 100644 inline {name}\ndata {}\n{body}\n",
+                        body.len()
+                    ));
+                }
+                script.push('\n');
+            }
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("git fast-import --quiet")
+                .current_dir(r.dir.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::inherit())
+                .spawn()
+                .and_then(|mut c| {
+                    use std::io::Write;
+                    c.stdin.take().unwrap().write_all(script.as_bytes())?;
+                    c.wait()
+                })
+                .unwrap();
+            assert!(out.success());
+            r.sh(&["reset", "-q", "--hard"]);
+            r
+        }
+
         pub fn write(&self, name: &str, content: &str) {
             let p = self.dir.path().join(name);
             if let Some(parent) = p.parent() {

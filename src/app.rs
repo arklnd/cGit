@@ -5,11 +5,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
 
 use crate::action::{Action, GitCmd};
 use crate::diffview::ViewOpts;
 use crate::git::status::{Status, parse_status};
 use crate::git::{Branch, DiffOpts, Git, RepoState, Stash};
+use crate::hits::{Hits, Pane};
+use crate::jobs::{JobResult, Jobs};
 use crate::popup::{
     CommitPopup, ConfirmPopup, HelpPopup, InputPopup, MenuPopup, MessagePopup, Outcome, Popup,
 };
@@ -105,6 +108,17 @@ pub struct App {
     pub should_quit: bool,
     pub last_poll: Instant,
     pub frame: u64,
+
+    /// Clickable regions of the last frame.
+    pub hits: Hits,
+    /// The scrollbar being dragged with the mouse.
+    pub drag: Option<(Pane, Rect)>,
+    pub last_click: Option<(Instant, Pane, usize)>,
+    pub jobs: Jobs,
+    /// Bumped when diff options change; background diffs from an older generation are dropped.
+    pub diff_gen: u64,
+    /// Set when the mouse setting changed; the main loop turns capture on or off.
+    pub mouse_request: Option<bool>,
 }
 
 const POLL_EVERY: Duration = Duration::from_secs(2);
@@ -143,6 +157,12 @@ impl App {
             should_quit: false,
             last_poll: Instant::now(),
             frame: 0,
+            hits: Hits::default(),
+            drag: None,
+            last_click: None,
+            jobs: Jobs::new(!cfg!(test)),
+            diff_gen: 0,
+            mouse_request: None,
         };
         app.history.limit = 300;
         app.apply_settings();
@@ -274,12 +294,19 @@ impl App {
 
     /// Store new display settings, re-run the diffs that depend on them and save to disk.
     pub fn update_settings(&mut self, new: Settings) {
+        if new.mouse != self.settings.mouse {
+            self.mouse_request = Some(new.mouse);
+        }
         let diff_changed = new.context_lines != self.settings.context_lines
             || new.ignore_whitespace != self.settings.ignore_whitespace
             || new.unchanged != self.settings.unchanged;
         self.settings = new;
         self.apply_settings();
         if diff_changed {
+            self.diff_gen += 1;
+            self.history.diffs.clear();
+            self.history.want = None;
+            self.history.inflight.retain(|k| !k.starts_with("x:"));
             self.changes.loaded = None;
             self.changes.raw.clear();
             self.history.diff_key = None;
@@ -326,6 +353,7 @@ impl App {
             }
         }
 
+        self.drain_jobs();
         let result = self.task.as_ref().map(|t| t.rx.try_recv());
         match result {
             Some(Ok(res)) => {
@@ -363,6 +391,37 @@ impl App {
                 views::changes::poll(self);
             }
         }
+        if self.tab == Tab::History {
+            views::history::poll(self);
+        }
+    }
+
+    /// Apply the results of background jobs that have finished.
+    fn drain_jobs(&mut self) {
+        let mut any = false;
+        while let Ok(result) = self.jobs.rx.try_recv() {
+            any = true;
+            match result {
+                JobResult::Detail { hash, data } => views::history::on_detail(self, hash, data),
+                JobResult::Diff {
+                    hash,
+                    file_sel,
+                    diff_gen,
+                    text,
+                } => views::history::on_diff(self, hash, file_sel, diff_gen, text),
+                JobResult::Log { scope, limit, rows } => {
+                    views::history::on_log(self, scope, limit, rows)
+                }
+            }
+        }
+        if any {
+            self.sync();
+        }
+    }
+
+    /// True while background work is pending, so the main loop polls more often.
+    pub fn busy(&self) -> bool {
+        views::history::busy(&self.history)
     }
 
     // --------------------------------------------------------------- keys
@@ -395,7 +454,13 @@ impl App {
         let Some(mut popup) = self.popup.take() else {
             return;
         };
-        match popup.on_key(key) {
+        let outcome = popup.on_key(key);
+        self.finish_popup(popup, outcome);
+    }
+
+    /// Keep the popup open, close it, or run what it asked for.
+    pub fn finish_popup(&mut self, popup: Popup, outcome: Outcome) {
+        match outcome {
             Outcome::Stay => self.popup = Some(popup),
             Outcome::Close => {}
             Outcome::Do(action) => self.exec(action),

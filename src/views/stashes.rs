@@ -3,11 +3,13 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{ListItem, Paragraph};
 
 use crate::action::{Action, GitCmd};
 use crate::app::App;
-use crate::diffview::{self, DiffView};
+use crate::diffview::{self, DiffSlot, DiffView};
+use crate::hits::Pane;
+use crate::listview::{RowList, Scroll, render_rows};
 use crate::popup::{ConfirmPopup, InputPopup, Popup};
 use crate::theme;
 use crate::util::truncate;
@@ -23,7 +25,7 @@ pub enum Focus {
 #[derive(Default)]
 pub struct State {
     pub selected: usize,
-    pub list: ListState,
+    pub scroll: Scroll,
     pub diff: DiffView,
     pub loaded: Option<String>,
     pub focus: Focus,
@@ -224,33 +226,35 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             inner,
         );
     } else {
-        let items: Vec<ListItem> = app
-            .stashes
-            .iter()
-            .map(|s| {
-                let msg = s
-                    .message
-                    .strip_prefix("On ")
-                    .map(|m| m.to_string())
-                    .unwrap_or_else(|| s.message.clone());
-                ListItem::new(vec![
-                    Line::from(vec![
-                        Span::styled(format!(" {} ", s.refname), Style::new().fg(theme::WARN)),
-                        Span::styled(s.date.clone(), theme::muted()),
-                    ]),
-                    Line::from(Span::raw(format!(
-                        "   {}",
-                        truncate(&msg, inner.width.saturating_sub(4) as usize)
-                    ))),
-                ])
-            })
-            .collect();
-        app.stash_view.list.select(Some(app.stash_view.selected));
-        f.render_stateful_widget(
-            List::new(items).highlight_style(theme::selected()),
+        let spec = RowList {
+            pane: Pane::StashList,
+            outer: left,
             inner,
-            &mut app.stash_view.list,
-        );
+            total: app.stashes.len(),
+            row_h: 2,
+            selected: Some(app.stash_view.selected),
+            highlight: theme::selected(),
+        };
+        let stashes = &app.stashes;
+        render_rows(f, &mut app.hits, &spec, &mut app.stash_view.scroll, |i| {
+            let s = &stashes[i];
+            let msg = s
+                .message
+                .strip_prefix("On ")
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| s.message.clone());
+            let item = ListItem::new(vec![
+                Line::from(vec![
+                    Span::styled(format!(" {} ", s.refname), Style::new().fg(theme::WARN)),
+                    Span::styled(s.date.clone(), theme::muted()),
+                ]),
+                Line::from(Span::raw(format!(
+                    "   {}",
+                    truncate(&msg, inner.width.saturating_sub(4) as usize)
+                ))),
+            ]);
+            (item, Some(i))
+        });
     }
 
     let focused = app.stash_view.focus == Focus::Diff;
@@ -267,7 +271,11 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         None => title("Diff", focused),
     };
     let opts = app.view_opts();
-    diffview::render(f, right, &mut app.stash_view.diff, ttl, focused, opts);
+    let slot = DiffSlot {
+        hits: &mut app.hits,
+        pane: Pane::StashDiff,
+    };
+    diffview::render(f, slot, right, &mut app.stash_view.diff, ttl, focused, opts);
 }
 
 #[cfg(test)]

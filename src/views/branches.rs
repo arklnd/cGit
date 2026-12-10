@@ -3,11 +3,13 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{ListItem, Paragraph};
 
 use crate::action::{Action, GitCmd, switch_cmd};
 use crate::app::App;
 use crate::git::{Branch, BranchKind};
+use crate::hits::Pane;
+use crate::listview::{RowList, Scroll, render_rows};
 use crate::popup::{ConfirmPopup, InputPopup, MenuPopup, Popup};
 use crate::theme;
 use crate::util::{fuzzy_match, truncate, width};
@@ -28,7 +30,7 @@ pub struct State {
     /// Indices into `App::branches`, grouped local -> remote -> tags.
     pub items: Vec<usize>,
     pub selected: usize,
-    pub list: ListState,
+    pub scroll: Scroll,
     pub detail: Detail,
 }
 
@@ -355,35 +357,60 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect) {
     }
 
     let w = inner.width as usize;
-    let mut rows: Vec<ListItem> = Vec::new();
-    let mut sel_row = None;
+    // group headers are display-only rows between the branches
+    #[derive(Clone, Copy)]
+    enum Row {
+        Header(BranchKind, usize),
+        Branch(usize),
+    }
+    let mut display: Vec<Row> = Vec::with_capacity(app.branch_view.items.len() + 3);
     let mut prev: Option<BranchKind> = None;
     for (pos, &bi) in app.branch_view.items.iter().enumerate() {
-        let b = &app.branches[bi];
-        if prev != Some(b.kind) {
-            prev = Some(b.kind);
-            let (label, color) = group_label(b.kind);
+        let kind = app.branches[bi].kind;
+        if prev != Some(kind) {
+            prev = Some(kind);
             let n = app
                 .branch_view
                 .items
                 .iter()
-                .filter(|&&i| app.branches[i].kind == b.kind)
+                .filter(|&&i| app.branches[i].kind == kind)
                 .count();
-            rows.push(ListItem::new(Line::styled(
-                format!("▾ {label} ({n})"),
-                Style::new().fg(color).add_modifier(Modifier::BOLD),
-            )));
+            display.push(Row::Header(kind, n));
         }
-        if pos == app.branch_view.selected {
-            sel_row = Some(rows.len());
-        }
-        rows.push(ListItem::new(branch_line(b, w)));
+        display.push(Row::Branch(pos));
     }
-    app.branch_view.list.select(sel_row);
-    f.render_stateful_widget(
-        List::new(rows).highlight_style(theme::selected()),
+    let selected = display
+        .iter()
+        .position(|r| matches!(r, Row::Branch(p) if *p == app.branch_view.selected));
+    let spec = RowList {
+        pane: Pane::Branches,
+        outer: area,
         inner,
-        &mut app.branch_view.list,
+        total: display.len(),
+        row_h: 1,
+        selected,
+        highlight: theme::selected(),
+    };
+    let (items, branches) = (&app.branch_view.items, &app.branches);
+    render_rows(
+        f,
+        &mut app.hits,
+        &spec,
+        &mut app.branch_view.scroll,
+        |row| match display[row] {
+            Row::Header(kind, n) => {
+                let (label, color) = group_label(kind);
+                let item = ListItem::new(Line::styled(
+                    format!("▾ {label} ({n})"),
+                    Style::new().fg(color).add_modifier(Modifier::BOLD),
+                ));
+                (item, None)
+            }
+            Row::Branch(pos) => (
+                ListItem::new(branch_line(&branches[items[pos]], w)),
+                Some(pos),
+            ),
+        },
     );
 }
 

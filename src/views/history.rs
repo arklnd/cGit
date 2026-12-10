@@ -3,13 +3,20 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{ListItem, Paragraph, Wrap};
+use std::collections::HashSet;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::action::{Action, GitCmd};
 use crate::app::App;
-use crate::diffview::{self, DiffView, ViewOpts};
+use crate::cache::Lru;
+use crate::diffview::{self, DiffSlot, DiffView, ViewOpts};
 use crate::git::log::LogScope;
-use crate::git::{Commit, CommitFile, LogRow, RefKind, RefLabel};
+use crate::git::{Commit, CommitFile, Git, LogRow, RefKind, RefLabel};
+use crate::hits::{Hits, Pane};
+use crate::jobs::JobResult;
+use crate::listview::{RowList, Scroll, render_rows};
 use crate::popup::{ConfirmPopup, InputPopup, MenuPopup, Popup};
 use crate::theme;
 use crate::util::{base64, truncate, width};
@@ -23,11 +30,20 @@ pub enum Focus {
     Diff,
 }
 
+#[derive(Clone, Debug)]
 pub struct Detail {
-    pub hash: String,
     pub parents: Vec<String>,
     pub body: String,
     pub files: Vec<CommitFile>,
+}
+
+/// What the user is looking at but has not finished loading. The background jobs only start
+/// once the selection has stayed put for [`DEBOUNCE`], so holding `j` never queues up git.
+#[derive(Clone, Debug)]
+pub struct Want {
+    pub hash: String,
+    pub file_sel: usize,
+    pub since: Instant,
 }
 
 #[derive(Default)]
@@ -36,22 +52,39 @@ pub struct State {
     /// Row index of every commit (graph-only rows are skipped).
     pub commits: Vec<usize>,
     pub selected: usize,
-    pub list: ListState,
+    pub graph_scroll: Scroll,
+    /// Widest graph prefix, measured once per load instead of on every frame.
+    pub graph_width: usize,
     pub scope: LogScope,
     pub limit: usize,
     pub exhausted: bool,
+    pub loading_more: bool,
+    /// Details of the selected commit, once loaded.
     pub detail: Option<Detail>,
+    /// The commit that `file_sel`, `detail` and `diff` belong to.
+    pub shown_hash: Option<String>,
     /// 0 = all files, n = file n-1
     pub file_sel: usize,
-    pub files_list: ListState,
+    pub files_scroll: Scroll,
     pub diff: DiffView,
     pub diff_key: Option<(String, usize)>,
+    /// The diff for `diff_key` is still being loaded.
+    pub diff_pending: bool,
     pub focus: Focus,
     pub zoom: bool,
     pub search: String,
+
+    pub want: Option<Want>,
+    pub inflight: HashSet<String>,
+    pub details: Lru<String, Detail, 64>,
+    pub diffs: Lru<(String, usize), String, 24>,
 }
 
 const PAGE: usize = 300;
+/// How long the selection must rest before details are fetched in the background.
+const DEBOUNCE: Duration = Duration::from_millis(70);
+/// Diffs bigger than this are not cached.
+const MAX_CACHED_DIFF: usize = 2_000_000;
 
 fn commit_at(st: &State, i: usize) -> Option<&Commit> {
     st.commits.get(i).and_then(|&r| st.rows[r].commit.as_ref())
@@ -62,73 +95,295 @@ pub fn selected_commit(st: &State) -> Option<&Commit> {
 }
 
 pub fn reload(app: &mut App) {
+    let limit = app.history.limit.max(PAGE);
+    app.history.limit = limit;
+    match app.git.log(&app.history.scope, limit, &app.remotes) {
+        Ok(rows) => apply_rows(app, rows, limit),
+        Err(e) => app.flash_err(e),
+    }
+}
+
+fn apply_rows(app: &mut App, rows: Vec<LogRow>, limit: usize) {
     // looking at the newest commit? keep following the tip after commits, pulls and checkouts
     let keep = selected_commit(&app.history)
         .filter(|_| app.history.selected > 0)
         .map(|c| c.hash.clone());
-    let limit = app.history.limit.max(PAGE);
-    app.history.limit = limit;
-    match app.git.log(&app.history.scope, limit, &app.remotes) {
-        Ok(rows) => {
-            let st = &mut app.history;
-            st.commits = rows
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.commit.is_some())
-                .map(|(i, _)| i)
-                .collect();
-            st.exhausted = st.commits.len() < limit;
-            st.rows = rows;
-            st.selected = keep
-                .and_then(|h| {
-                    (0..st.commits.len()).find(|&i| commit_at(st, i).is_some_and(|c| c.hash == h))
-                })
-                .unwrap_or(0)
-                .min(st.commits.len().saturating_sub(1));
-            st.detail = None;
-            st.diff_key = None;
-        }
-        Err(e) => app.flash_err(e),
+    let st = &mut app.history;
+    st.commits = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.commit.is_some())
+        .map(|(i, _)| i)
+        .collect();
+    st.exhausted = st.commits.len() < limit;
+    st.graph_width = rows
+        .iter()
+        .map(|r| r.graph.trim_end().chars().count())
+        .max()
+        .unwrap_or(2);
+    st.rows = rows;
+    st.selected = keep
+        .and_then(|h| {
+            (0..st.commits.len()).find(|&i| commit_at(st, i).is_some_and(|c| c.hash == h))
+        })
+        .unwrap_or(0)
+        .min(st.commits.len().saturating_sub(1));
+}
+
+fn load_detail(git: &Git, commit: &Commit) -> Detail {
+    Detail {
+        parents: commit.parents.clone(),
+        body: git.commit_body(&commit.hash),
+        files: git
+            .commit_files(&commit.hash, &commit.parents)
+            .unwrap_or_default(),
+    }
+}
+
+/// What is already known without asking git: enough to show the commit instantly.
+fn provisional_detail(commit: &Commit) -> Detail {
+    Detail {
+        parents: commit.parents.clone(),
+        body: commit.subject.clone(),
+        files: Vec::new(),
+    }
+}
+
+fn show_diff(st: &mut State, text: Result<String, String>) {
+    match text {
+        Ok(t) if t.trim().is_empty() => st
+            .diff
+            .set_message("No changes in this commit (empty or merge)"),
+        Ok(t) => st.diff.set_text(&t, false),
+        Err(e) => st.diff.set_message(e),
     }
 }
 
 pub fn sync(app: &mut App) {
     let Some(commit) = selected_commit(&app.history).cloned() else {
-        app.history.detail = None;
-        app.history.diff.set_message("No commits yet");
+        let st = &mut app.history;
+        st.detail = None;
+        st.shown_hash = None;
+        st.diff_key = None;
+        st.want = None;
+        st.diff.set_message("No commits yet");
         return;
     };
+    let immediate = !app.jobs.enabled;
     let git = &app.git;
     let st = &mut app.history;
-    if st.detail.as_ref().map(|d| d.hash.as_str()) != Some(commit.hash.as_str()) {
-        let files = git
-            .commit_files(&commit.hash, &commit.parents)
-            .unwrap_or_default();
-        st.detail = Some(Detail {
-            hash: commit.hash.clone(),
-            parents: commit.parents.clone(),
-            body: git.commit_body(&commit.hash),
-            files,
-        });
+
+    // a different commit than last time: forget everything that belonged to the old one
+    if st.shown_hash.as_deref() != Some(commit.hash.as_str()) {
+        st.shown_hash = Some(commit.hash.clone());
         st.file_sel = 0;
+        st.files_scroll = Scroll::default();
+        st.detail = st.details.get(&commit.hash).cloned();
         st.diff_key = None;
+        st.diff_pending = false;
     }
+
+    // message body and file list
+    if st.detail.is_none() && immediate {
+        let d = load_detail(git, &commit);
+        st.details.insert(commit.hash.clone(), d.clone());
+        st.detail = Some(d);
+    }
+
+    // the diff of the chosen file (or of the whole commit)
     let key = (commit.hash.clone(), st.file_sel);
     if st.diff_key.as_ref() != Some(&key) {
-        let detail = st.detail.as_ref().expect("detail loaded above");
-        let file = if st.file_sel == 0 {
-            None
+        st.diff_key = Some(key.clone());
+        st.diff_pending = false;
+        if let Some(text) = st.diffs.get(&key).cloned() {
+            show_diff(st, Ok(text));
+        } else if immediate {
+            let file = st
+                .detail
+                .as_ref()
+                .and_then(|d| st.file_sel.checked_sub(1).and_then(|i| d.files.get(i)));
+            let res = git
+                .commit_diff(&commit.hash, &commit.parents, file)
+                .map_err(|e| e.to_string());
+            if let Ok(t) = &res {
+                st.diffs.insert(key, t.clone());
+            }
+            show_diff(st, res);
         } else {
-            detail.files.get(st.file_sel - 1)
-        };
-        match git.commit_diff(&commit.hash, &commit.parents, file) {
-            Ok(t) if t.trim().is_empty() => st
-                .diff
-                .set_message("No changes in this commit (empty or merge)"),
-            Ok(t) => st.diff.set_text(&t, false),
-            Err(e) => st.diff.set_message(e.to_string()),
+            st.diff.set_message("Loading diff…");
+            st.diff_pending = true;
         }
-        st.diff_key = Some(key);
+    }
+
+    // anything still missing is fetched in the background once the selection settles
+    let missing = st.detail.is_none() || st.diff_pending;
+    if !missing {
+        st.want = None;
+    } else if st
+        .want
+        .as_ref()
+        .is_none_or(|w| w.hash != commit.hash || w.file_sel != st.file_sel)
+    {
+        st.want = Some(Want {
+            hash: commit.hash.clone(),
+            file_sel: st.file_sel,
+            since: Instant::now(),
+        });
+    }
+}
+
+fn spawn_detail(app: &mut App, commit: &Commit) {
+    let key = format!("d:{}", commit.hash);
+    if !app.history.inflight.insert(key) {
+        return;
+    }
+    let (git, tx, commit) = (app.git.clone(), app.jobs.tx.clone(), commit.clone());
+    thread::spawn(move || {
+        let data = Ok(load_detail(&git, &commit));
+        let _ = tx.send(JobResult::Detail {
+            hash: commit.hash,
+            data,
+        });
+    });
+}
+
+fn spawn_diff(app: &mut App, commit: &Commit) {
+    let st = &app.history;
+    let file_sel = st.file_sel;
+    let file = st.detail.as_ref().and_then(|d| {
+        file_sel
+            .checked_sub(1)
+            .and_then(|i| d.files.get(i))
+            .cloned()
+    });
+    if file_sel > 0 && file.is_none() {
+        return; // the file list is not loaded yet; the diff is requested after it arrives
+    }
+    let key = format!("x:{}:{file_sel}", commit.hash);
+    if !app.history.inflight.insert(key) {
+        return;
+    }
+    let (git, tx, commit) = (app.git.clone(), app.jobs.tx.clone(), commit.clone());
+    let diff_gen = app.diff_gen;
+    thread::spawn(move || {
+        let text = git
+            .commit_diff(&commit.hash, &commit.parents, file.as_ref())
+            .map_err(|e| e.to_string());
+        let _ = tx.send(JobResult::Diff {
+            hash: commit.hash,
+            file_sel,
+            diff_gen,
+            text,
+        });
+    });
+}
+
+/// Called on every tick: start debounced work and page in more history.
+pub fn poll(app: &mut App) {
+    maybe_load_more(app);
+    let Some(want) = app.history.want.clone() else {
+        return;
+    };
+    if want.since.elapsed() < DEBOUNCE {
+        return;
+    }
+    let Some(commit) = selected_commit(&app.history).cloned() else {
+        app.history.want = None;
+        return;
+    };
+    if commit.hash != want.hash || app.history.file_sel != want.file_sel {
+        return; // the selection moved on; `sync` has already made a fresh request
+    }
+    if app.history.detail.is_none() {
+        spawn_detail(app, &commit);
+    }
+    if app.history.diff_pending {
+        spawn_diff(app, &commit);
+    }
+    app.history.want = None;
+}
+
+pub fn on_detail(app: &mut App, hash: String, data: Result<Detail, String>) {
+    let st = &mut app.history;
+    st.inflight.remove(&format!("d:{hash}"));
+    let Ok(detail) = data else { return };
+    st.details.insert(hash.clone(), detail.clone());
+    if st.shown_hash.as_deref() == Some(hash.as_str()) && st.detail.is_none() {
+        st.detail = Some(detail);
+        // a file diff that had to wait for the file list can go now
+        if st.diff_pending {
+            st.want = Some(Want {
+                hash,
+                file_sel: st.file_sel,
+                since: Instant::now() - DEBOUNCE,
+            });
+        }
+    }
+}
+
+pub fn on_diff(
+    app: &mut App,
+    hash: String,
+    file_sel: usize,
+    diff_gen: u64,
+    text: Result<String, String>,
+) {
+    let current_gen = app.diff_gen;
+    let st = &mut app.history;
+    st.inflight.remove(&format!("x:{hash}:{file_sel}"));
+    if diff_gen != current_gen {
+        return; // requested with display options that have changed since
+    }
+    let key = (hash, file_sel);
+    if let Ok(t) = &text
+        && t.len() <= MAX_CACHED_DIFF
+    {
+        st.diffs.insert(key.clone(), t.clone());
+    }
+    if st.diff_key.as_ref() == Some(&key) && st.diff_pending {
+        st.diff_pending = false;
+        show_diff(st, text);
+    }
+}
+
+pub fn on_log(app: &mut App, scope: LogScope, limit: usize, rows: Result<Vec<LogRow>, String>) {
+    app.history.loading_more = false;
+    if scope != app.history.scope || limit != app.history.limit {
+        return; // superseded, e.g. the scope was toggled meanwhile
+    }
+    match rows {
+        Ok(rows) => apply_rows(app, rows, limit),
+        Err(e) => app.flash_err(e),
+    }
+}
+
+/// Is there anything left to wait for?
+pub fn busy(st: &State) -> bool {
+    st.want.is_some() || !st.inflight.is_empty() || st.loading_more
+}
+
+/// Load the next page of history when the selection or the viewport gets close to the end.
+pub fn maybe_load_more(app: &mut App) {
+    let st = &app.history;
+    if st.exhausted || st.loading_more || st.commits.is_empty() {
+        return;
+    }
+    let by_selection = st.selected + 25 >= st.commits.len();
+    let by_viewport = st.graph_scroll.offset + st.graph_scroll.cap + 40 >= st.rows.len();
+    if !(by_selection || by_viewport) {
+        return;
+    }
+    app.history.limit += PAGE;
+    if app.jobs.enabled {
+        app.history.loading_more = true;
+        let (git, tx, remotes) = (app.git.clone(), app.jobs.tx.clone(), app.remotes.clone());
+        let (scope, limit) = (app.history.scope.clone(), app.history.limit);
+        thread::spawn(move || {
+            let rows = git.log(&scope, limit, &remotes).map_err(|e| e.to_string());
+            let _ = tx.send(JobResult::Log { scope, limit, rows });
+        });
+    } else {
+        reload(app);
     }
 }
 
@@ -169,10 +424,7 @@ fn find(app: &mut App, dir: isize, include_current: bool) {
 fn move_commit(app: &mut App, delta: isize) {
     let len = app.history.commits.len();
     move_sel(&mut app.history.selected, len, delta);
-    if !app.history.exhausted && app.history.selected + 25 >= len {
-        app.history.limit += PAGE;
-        reload(app);
-    }
+    maybe_load_more(app);
 }
 
 pub fn on_key(app: &mut App, key: KeyEvent) -> bool {
@@ -363,6 +615,7 @@ fn toggle_scope(app: &mut App) -> bool {
     };
     app.history.selected = 0;
     app.history.limit = PAGE;
+    app.history.loading_more = false;
     reload(app);
     let msg = match app.history.scope {
         LogScope::All => "Showing all branches",
@@ -437,14 +690,15 @@ fn diff_key(app: &mut App, key: KeyEvent) -> bool {
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let opts = app.view_opts();
     let st = &mut app.history;
+    let hits = &mut app.hits;
     if st.zoom {
-        draw_detail(st, f, area, opts);
+        draw_detail(st, hits, f, area, opts);
     } else {
         let w = (area.width * 46 / 100).clamp(30.min(area.width), 100);
         let [left, right] =
             Layout::horizontal([Constraint::Length(w), Constraint::Min(10)]).areas(area);
-        draw_graph(st, f, left);
-        draw_detail(st, f, right, opts);
+        draw_graph(st, hits, f, left);
+        draw_detail(st, hits, f, right, opts);
     }
 }
 
@@ -543,16 +797,23 @@ fn row_line(row: &LogRow, gw: usize, w: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw_graph(st: &mut State, f: &mut Frame, area: Rect) {
+fn draw_graph(st: &mut State, hits: &mut Hits, f: &mut Frame, area: Rect) {
     let focused = st.focus == Focus::Graph;
     let scope = match st.scope {
         LogScope::All => "all branches",
         LogScope::Head => "current branch",
     };
     let more = if st.exhausted { "" } else { "+" };
+    let loading = if st.loading_more { " loading…" } else { "" };
     let mut block = pane_block(title(format!("History · {scope}"), focused), focused).title_bottom(
         Line::styled(
-            format!(" {}/{}{} ", st.selected + 1, st.commits.len(), more),
+            format!(
+                " {}/{}{}{} ",
+                st.selected + 1,
+                st.commits.len(),
+                more,
+                loading
+            ),
             theme::muted(),
         ),
     );
@@ -576,28 +837,24 @@ fn draw_graph(st: &mut State, f: &mut Frame, area: Rect) {
     }
 
     let w = inner.width as usize;
-    let gw = st
-        .rows
-        .iter()
-        .map(|r| r.graph.trim_end().chars().count())
-        .max()
-        .unwrap_or(2)
-        .clamp(2, (w / 3).max(4));
-    let items: Vec<ListItem> = st
-        .rows
-        .iter()
-        .map(|r| ListItem::new(row_line(r, gw, w)))
-        .collect();
-    let sel_row = st.commits.get(st.selected).copied();
-    st.list.select(sel_row);
-    f.render_stateful_widget(
-        List::new(items).highlight_style(theme::selected()),
+    let gw = st.graph_width.clamp(2, (w / 3).max(4));
+    let spec = RowList {
+        pane: Pane::HistoryGraph,
+        outer: area,
         inner,
-        &mut st.list,
-    );
+        total: st.rows.len(),
+        row_h: 1,
+        selected: st.commits.get(st.selected).copied(),
+        highlight: theme::selected(),
+    };
+    let (rows, commits) = (&st.rows, &st.commits);
+    render_rows(f, hits, &spec, &mut st.graph_scroll, |row| {
+        let item = ListItem::new(row_line(&rows[row], gw, w));
+        (item, commits.binary_search(&row).ok())
+    });
 }
 
-fn detail_info(c: &Commit, d: &Detail) -> Vec<Line<'static>> {
+fn detail_info(c: &Commit, d: &Detail, loading: bool) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::from(vec![
             Span::styled("commit ", theme::muted()),
@@ -645,16 +902,29 @@ fn detail_info(c: &Commit, d: &Detail) -> Vec<Line<'static>> {
     for l in body {
         lines.push(Line::raw(l.to_string()));
     }
+    if loading {
+        lines.push(Line::styled("…", theme::muted()));
+    }
     lines
 }
 
-fn draw_detail(st: &mut State, f: &mut Frame, area: Rect, opts: ViewOpts) {
-    let (Some(commit), Some(detail)) = (selected_commit(st).cloned(), st.detail.as_ref()) else {
+fn draw_detail(st: &mut State, hits: &mut Hits, f: &mut Frame, area: Rect, opts: ViewOpts) {
+    let Some(commit) = selected_commit(st).cloned() else {
         f.render_widget(pane_block(title("Commit", false), false), area);
         return;
     };
+    // Show what the log already told us right away; the rest fills in when it has loaded.
+    let loading = st.detail.is_none();
+    let provisional;
+    let detail: &Detail = match st.detail.as_ref() {
+        Some(d) => d,
+        None => {
+            provisional = provisional_detail(&commit);
+            &provisional
+        }
+    };
 
-    let info = detail_info(&commit, detail);
+    let info = detail_info(&commit, detail, loading);
     let info_h = (info.len() as u16 + 2).clamp(5, if st.zoom { 16 } else { 12 });
     let files_h = ((detail.files.len() as u16 + 1).min(8) + 2).max(3);
     let [info_a, files_a, diff_a] = Layout::vertical([
@@ -673,23 +943,50 @@ fn draw_detail(st: &mut State, f: &mut Frame, area: Rect, opts: ViewOpts) {
     let files_focus = st.focus == Focus::Files;
     let total_a: u32 = detail.files.iter().filter_map(|f| f.added).sum();
     let total_d: u32 = detail.files.iter().filter_map(|f| f.deleted).sum();
+    let count = if loading {
+        "…".to_string()
+    } else {
+        detail.files.len().to_string()
+    };
     let fblock = pane_block(
-        title(
-            format!("Files changed ({})", detail.files.len()),
-            files_focus,
-        ),
+        title(format!("Files changed ({count})"), files_focus),
         files_focus,
     );
     let finner = fblock.inner(files_a);
     f.render_widget(fblock, files_a);
     let fw = finner.width as usize;
-    let mut items: Vec<ListItem> = vec![ListItem::new(Line::from(vec![
-        Span::styled(" ≡ ", theme::muted()),
-        Span::raw("All files"),
-        Span::styled(format!("  +{total_a}"), Style::new().fg(theme::OK)),
-        Span::styled(format!(" −{total_d}"), Style::new().fg(theme::ERR)),
-    ]))];
-    for file in &detail.files {
+    let spec = RowList {
+        pane: Pane::HistoryFiles,
+        outer: files_a,
+        inner: finner,
+        total: if loading { 1 } else { detail.files.len() + 1 },
+        row_h: 1,
+        selected: Some(st.file_sel),
+        highlight: if files_focus {
+            theme::selected()
+        } else {
+            Style::new().bg(theme::SEL_BG)
+        },
+    };
+    let files = &detail.files;
+    render_rows(f, hits, &spec, &mut st.files_scroll, |row| {
+        if row == 0 {
+            let mut spans = vec![Span::styled(" ≡ ", theme::muted()), Span::raw("All files")];
+            if loading {
+                spans.push(Span::styled("  loading the file list…", theme::muted()));
+            } else {
+                spans.push(Span::styled(
+                    format!("  +{total_a}"),
+                    Style::new().fg(theme::OK),
+                ));
+                spans.push(Span::styled(
+                    format!(" −{total_d}"),
+                    Style::new().fg(theme::ERR),
+                ));
+            }
+            return (ListItem::new(Line::from(spans)), Some(0));
+        }
+        let file = &files[row - 1];
         let stats = match (file.added, file.deleted) {
             (Some(a), Some(d)) => format!("+{a} −{d}"),
             _ => "binary".to_string(),
@@ -700,7 +997,7 @@ fn draw_detail(st: &mut State, f: &mut Frame, area: Rect, opts: ViewOpts) {
         };
         let name = crate::util::shorten_left(&name, fw.saturating_sub(6 + width(&stats)));
         let pad = fw.saturating_sub(4 + width(&name) + width(&stats));
-        items.push(ListItem::new(Line::from(vec![
+        let line = Line::from(vec![
             Span::raw(" "),
             Span::styled(
                 file.status.to_string(),
@@ -712,18 +1009,9 @@ fn draw_detail(st: &mut State, f: &mut Frame, area: Rect, opts: ViewOpts) {
             Span::raw(name),
             Span::raw(" ".repeat(pad)),
             Span::styled(stats, theme::muted()),
-        ])));
-    }
-    st.files_list.select(Some(st.file_sel));
-    f.render_stateful_widget(
-        List::new(items).highlight_style(if files_focus {
-            theme::selected()
-        } else {
-            Style::new().bg(theme::SEL_BG)
-        }),
-        finner,
-        &mut st.files_list,
-    );
+        ]);
+        (ListItem::new(line), Some(row))
+    });
 
     // diff
     let diff_focus = st.focus == Focus::Diff;
@@ -736,8 +1024,13 @@ fn draw_detail(st: &mut State, f: &mut Frame, area: Rect, opts: ViewOpts) {
             .map(|f| f.path.clone())
             .unwrap_or_default()
     };
+    let slot = DiffSlot {
+        hits,
+        pane: Pane::HistoryDiff,
+    };
     diffview::render(
         f,
+        slot,
         diff_a,
         &mut st.diff,
         title(format!("Diff — {name}"), diff_focus),
@@ -812,5 +1105,341 @@ mod tests {
         app.on_key(press('a'));
         assert_eq!(app.history.scope, LogScope::Head);
         assert!(app.history.commits.len() < all);
+    }
+
+    // ---- background loading ---------------------------------------------------------
+
+    use std::time::Duration;
+
+    fn settle(app: &mut App) {
+        let start = Instant::now();
+        loop {
+            app.tick();
+            if !app.busy() {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "background work never finished"
+            );
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    fn render(app: &mut App, w: u16, h: u16) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn history_app(commits: usize) -> (TestRepo, App) {
+        let r = TestRepo::new();
+        for i in 0..commits {
+            r.commit_file(
+                &format!("f{i}.txt"),
+                &format!("{i}\n"),
+                &format!("commit {i}"),
+            );
+        }
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.set_tab(crate::app::Tab::History);
+        settle(&mut app);
+        (r, app)
+    }
+
+    #[test]
+    fn holding_a_key_starts_no_git_work_until_you_pause() {
+        let (_r, mut app) = history_app(30);
+        assert!(
+            app.history.detail.is_some(),
+            "the first commit was loaded in the background"
+        );
+        let cached_before = app.history.details.len();
+
+        for _ in 0..15 {
+            app.on_key(press('j'));
+        }
+        assert_eq!(selected_commit(&app.history).unwrap().subject, "commit 14");
+        assert!(
+            app.history.inflight.is_empty(),
+            "nothing is started while the selection moves"
+        );
+        assert!(app.history.want.is_some(), "but the final commit is wanted");
+        assert!(
+            app.history.detail.is_none(),
+            "there is no stale detail from another commit"
+        );
+
+        std::thread::sleep(DEBOUNCE + Duration::from_millis(30));
+        app.tick();
+        assert_eq!(
+            app.history.inflight.len(),
+            2,
+            "one job for the details, one for the diff"
+        );
+        settle(&mut app);
+        assert!(app.history.detail.is_some() && !app.history.diff_pending);
+        assert_eq!(
+            app.history.details.len(),
+            cached_before + 1,
+            "only the commit you stopped on was loaded, not the 14 you scrolled past"
+        );
+        assert!(
+            app.history
+                .diff
+                .diff
+                .lines
+                .iter()
+                .any(|l| l.raw.contains("f15.txt") || l.raw.contains("+14")),
+            "the diff shown belongs to the selected commit"
+        );
+    }
+
+    #[test]
+    fn what_the_log_already_knows_is_shown_without_waiting() {
+        let (_r, mut app) = history_app(10);
+        app.on_key(press('j'));
+        assert!(app.history.detail.is_none());
+        let screen = render(&mut app, 140, 30);
+        let c = selected_commit(&app.history).unwrap().clone();
+        assert!(screen.contains(&c.hash), "full hash from the log row");
+        assert!(screen.contains("Author  Test"), "author from the log row");
+        assert!(
+            screen.contains("commit 8"),
+            "the subject doubles as the message until it loads"
+        );
+        assert!(screen.contains("loading the file list"), "{screen}");
+        assert!(screen.contains("Loading diff"), "{screen}");
+        assert!(
+            !screen.contains("f9.txt"),
+            "nothing from the previous commit is left on screen"
+        );
+
+        settle(&mut app);
+        let screen = render(&mut app, 140, 30);
+        assert!(screen.contains("f8.txt") && !screen.contains("loading the file list"));
+    }
+
+    #[test]
+    fn commits_you_already_visited_come_back_instantly() {
+        let (_r, mut app) = history_app(12);
+        for _ in 0..3 {
+            app.on_key(press('j'));
+            std::thread::sleep(DEBOUNCE + Duration::from_millis(20));
+            settle(&mut app);
+        }
+        app.on_key(press('k')); // back to a commit that was loaded before: no tick, no wait
+        assert!(app.history.detail.is_some());
+        assert!(!app.history.diff_pending);
+        assert!(app.history.want.is_none());
+        assert!(!app.history.diff.diff.is_empty());
+        assert!(app.history.inflight.is_empty());
+    }
+
+    #[test]
+    fn a_file_diff_waits_for_the_file_list_then_loads() {
+        let r = TestRepo::new();
+        r.commit_file("one.txt", "1\n", "first");
+        r.write("two.txt", "2\n");
+        r.write("three.txt", "3\n");
+        r.sh(&["add", "."]);
+        r.sh(&["commit", "-q", "-m", "two files"]);
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.set_tab(crate::app::Tab::History);
+        settle(&mut app);
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.on_key(press('j'));
+        assert_eq!(app.history.file_sel, 1);
+        assert!(app.history.diff_pending);
+        settle(&mut app);
+        let diff: String = app
+            .history
+            .diff
+            .diff
+            .lines
+            .iter()
+            .map(|l| l.raw.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            diff.contains("three.txt") && !diff.contains("two.txt"),
+            "{diff}"
+        );
+    }
+
+    #[test]
+    fn results_for_old_display_options_are_dropped() {
+        let (_r, mut app) = history_app(5);
+        app.on_key(press('j'));
+        assert!(app.history.diff_pending);
+        let hash = selected_commit(&app.history).unwrap().hash.clone();
+        let old_gen = app.diff_gen;
+        let mut s = app.settings.clone();
+        s.context_lines = 8;
+        app.update_settings(s);
+        assert_eq!(app.diff_gen, old_gen + 1);
+
+        on_diff(
+            &mut app,
+            hash.clone(),
+            0,
+            old_gen,
+            Ok("diff --git a/x b/x\n+stale\n".into()),
+        );
+        assert!(app.history.diff_pending, "the stale diff was not shown");
+        assert!(
+            !app.history
+                .diff
+                .diff
+                .lines
+                .iter()
+                .any(|l| l.raw.contains("stale"))
+        );
+        let key = (hash, 0);
+        assert!(
+            app.history.diffs.get(&key).is_none(),
+            "and not cached either"
+        );
+    }
+
+    #[test]
+    fn more_history_is_paged_in_without_blocking_and_keeps_the_selection() {
+        let r = TestRepo::with_commits(350);
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.set_tab(crate::app::Tab::History);
+        settle(&mut app);
+        assert_eq!(app.history.commits.len(), 300);
+        assert!(!app.history.exhausted);
+
+        app.on_key(press('G')); // jump to the end of what is loaded
+        assert!(
+            app.history.loading_more,
+            "the next page is requested in the background"
+        );
+        let at_end = selected_commit(&app.history).unwrap().hash.clone();
+        assert_eq!(
+            app.history.commits.len(),
+            300,
+            "the screen did not wait for it"
+        );
+        let screen = render(&mut app, 140, 24);
+        assert!(screen.contains("loading…"), "the title says so:\n{screen}");
+
+        settle(&mut app);
+        assert!(!app.history.loading_more);
+        assert_eq!(app.history.commits.len(), 350);
+        assert!(app.history.exhausted);
+        assert_eq!(
+            selected_commit(&app.history).unwrap().hash,
+            at_end,
+            "same commit stays selected"
+        );
+
+        // dragging the scrollbar to the bottom of a long list also pages in more
+        let r2 = TestRepo::with_commits(350);
+        let mut app2 = App::new(r2.git.clone());
+        app2.jobs.enabled = true;
+        app2.set_tab(crate::app::Tab::History);
+        settle(&mut app2);
+        render(&mut app2, 140, 24);
+        app2.scroll_to(crate::hits::Pane::HistoryGraph, 1.0);
+        app2.tick();
+        assert!(app2.history.loading_more || app2.history.commits.len() > 300);
+        settle(&mut app2);
+        assert_eq!(app2.history.commits.len(), 350);
+    }
+
+    #[test]
+    fn switching_scope_cancels_a_pending_page() {
+        let r = TestRepo::with_commits(350);
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.set_tab(crate::app::Tab::History);
+        settle(&mut app);
+        app.on_key(press('G'));
+        assert!(app.history.loading_more);
+        app.on_key(press('a')); // all branches -> current branch: restarts at one page
+        assert!(!app.history.loading_more);
+        settle(&mut app);
+        assert_eq!(app.history.scope, LogScope::Head);
+        assert_eq!(
+            app.history.commits.len(),
+            300,
+            "the superseded page was ignored"
+        );
+    }
+}
+
+#[cfg(test)]
+mod perf {
+    use super::*;
+    use std::time::Instant;
+
+    fn big_repo(commits: usize) -> crate::git::testutil::TestRepo {
+        crate::git::testutil::TestRepo::with_commits(commits)
+    }
+
+    fn wait_idle(app: &mut App) {
+        let start = Instant::now();
+        while app.busy() {
+            app.tick();
+            assert!(start.elapsed() < std::time::Duration::from_secs(30));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        app.tick();
+    }
+
+    fn profile(label: &str, background: bool, r: &crate::git::testutil::TestRepo) {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = background;
+        app.set_tab(crate::app::Tab::History);
+        wait_idle(&mut app);
+        let mut term = Terminal::new(TestBackend::new(180, 50)).unwrap();
+
+        let t = Instant::now();
+        for _ in 0..20 {
+            term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        }
+        let draw = t.elapsed() / 20;
+
+        // holding `j`: key event + redraw, with no pause between presses
+        let t = Instant::now();
+        for _ in 0..60 {
+            app.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+            app.tick();
+            term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        }
+        let held = t.elapsed() / 60;
+
+        let t = Instant::now();
+        wait_idle(&mut app);
+        let settle = t.elapsed();
+        println!(
+            "{label:<28} draw {draw:>8.2?}/frame | held `j` {held:>8.2?}/step | settle after release {settle:>8.2?} | {} rows",
+            app.history.rows.len()
+        );
+    }
+
+    #[test]
+    #[ignore = "profiling: cargo test perf_history -- --ignored --nocapture"]
+    fn perf_history() {
+        let r = big_repo(3000);
+        profile("inline git (old behaviour)", false, &r);
+        profile("background + debounce + cache", true, &r);
     }
 }

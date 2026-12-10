@@ -1,8 +1,13 @@
 mod action;
 mod app;
+mod cache;
 mod diffview;
 mod editor;
 mod git;
+mod hits;
+mod jobs;
+mod listview;
+mod mouse;
 mod popup;
 mod settings;
 mod switcher;
@@ -18,7 +23,10 @@ use std::time::Duration;
 
 use anyhow::Result;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
+};
+use ratatui::crossterm::execute;
 
 use app::{App, External};
 use git::Git;
@@ -52,20 +60,45 @@ fn main() -> Result<()> {
         .map(Settings::load)
         .unwrap_or_default();
     let mut app = App::new_with(git, settings, settings_path);
-    ratatui::run(|terminal| run(terminal, &mut app))?;
+    ratatui::run(|terminal| {
+        // ratatui's panic hook restores the screen but knows nothing about the mouse
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            set_mouse(false);
+            previous(info);
+        }));
+        set_mouse(app.settings.mouse);
+        let result = run(terminal, &mut app);
+        set_mouse(false);
+        result
+    })?;
     Ok(())
+}
+
+/// Ask the terminal to report clicks, drags and the wheel (or stop doing so).
+fn set_mouse(on: bool) {
+    let mut out = io::stdout();
+    let _ = if on {
+        execute!(out, EnableMouseCapture)
+    } else {
+        execute!(out, DisableMouseCapture)
+    };
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     loop {
         terminal.draw(|frame| ui::draw(frame, app))?;
 
-        if event::poll(Duration::from_millis(100))? {
+        // wake up quickly while something is loading in the background
+        let wait = if app.busy() { 15 } else { 100 };
+        if event::poll(Duration::from_millis(wait))? {
+            // handle everything that is queued before drawing again, so a fast wheel or a
+            // held key costs one redraw rather than one per event
             loop {
-                if let Event::Key(key) = event::read()?
-                    && key.kind != KeyEventKind::Release
-                {
-                    app.on_key(key);
+                match event::read()? {
+                    Event::Key(key) if key.kind != KeyEventKind::Release => app.on_key(key),
+                    Event::Mouse(mouse) => app.on_mouse(mouse),
+                    _ => {}
                 }
                 if app.should_quit || !event::poll(Duration::ZERO)? {
                     break;
@@ -73,6 +106,9 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
             }
         }
         app.tick();
+        if let Some(on) = app.mouse_request.take() {
+            set_mouse(on);
+        }
 
         if let Some(ext) = app.external.take() {
             run_external(terminal, app, ext);
@@ -93,6 +129,7 @@ fn run_external(terminal: &mut DefaultTerminal, app: &mut App, ext: External) {
     let program = parts.next().unwrap_or("vi").to_string();
     let extra: Vec<String> = parts.map(|s| s.to_string()).collect();
 
+    set_mouse(false);
     ratatui::restore();
     let status = Command::new(&program)
         .args(&extra)
@@ -100,6 +137,7 @@ fn run_external(terminal: &mut DefaultTerminal, app: &mut App, ext: External) {
         .current_dir(&app.git.root)
         .status();
     *terminal = ratatui::init();
+    set_mouse(app.settings.mouse);
 
     match status {
         Ok(_) => app.after_external(),

@@ -17,10 +17,10 @@ Requires `git` on your `PATH`. Press `?` inside the app for the key reference.
 | Tab | What it does |
 |---|---|
 | **1 Changes** | Staged / unstaged / conflicted files with a live diff. Stage or unstage files, **single hunks, or everything at once**; discard, stash, commit (with amend), open a file in `$VISUAL`/`$EDITOR`. Refreshes by itself when files change on disk. |
-| **2 History** | Commit graph drawn as a tree (`●` commits, `◆` merges, `◉` HEAD) with branch/tag/remote badges. Commit details, per-file diffs with `+/−` counts, zoom mode, search, all-branches vs current-branch scope, lazy loading of older commits. Checkout, branch here, tag, cherry-pick, revert, reset (soft/mixed/hard), copy hash. |
+| **2 History** | Commit graph drawn as a tree (`●` commits, `◆` merges, `◉` HEAD) with branch/tag/remote badges. Commit details, per-file diffs with `+/−` counts, zoom mode, search, all-branches vs current-branch scope, older commits are paged in on demand, and details load in the background so scrolling stays smooth. Checkout, branch here, tag, cherry-pick, revert, reset (soft/mixed/hard), copy hash. |
 | **3 Branches** | Local, remote and tag lists with ahead/behind, what is unique to each side, switch, create, rename, delete (local, remote, tag), merge (ff / no-ff / squash), rebase. |
 | **4 Stashes** | List, preview the diff, new stash (includes untracked files), apply, pop, drop, branch from stash. |
-| **6 Settings** | **Git identity**: view and edit `user.name` / `user.email` for *this repository* and *globally*, see which one wins, remove a value. **Diff options**: unified or **side-by-side** layout, **fold unchanged areas or show the whole file**, ignore whitespace, context lines, tab width. **Remotes**: list, add, change URL, rename, remove, and fetch a single remote. |
+| **6 Settings** | **Git identity**: view and edit `user.name` / `user.email` for *this repository* and *globally*, see which one wins, remove a value. **Diff options**: unified or **side-by-side** layout, **fold unchanged areas or show the whole file**, ignore whitespace, context lines, tab width (all global: they apply to every diff in every tab). **Interface**: turn mouse support on or off. **Remotes**: list, add, change URL, rename, remove, and fetch a single remote. |
 | **5 Conflicts** | Resolve each hunk with *current / incoming / both / neither*, undo, save and stage; take a whole side; keep/remove files for delete conflicts; continue, abort or skip the running merge, rebase, cherry-pick or revert. Conflicts found after any operation take you here automatically. |
 | **Branch switcher** (`b`) | Fuzzy-searchable popup with match highlighting, All/Local/Remote/Tags filters, ahead/behind and last-commit preview. Remote branches become tracking branches, and typing an unknown name offers *Create branch*. |
 
@@ -32,6 +32,20 @@ for new branches), open another repository (`O`), and helpful recoveries instead
 * pull on diverged branches → choose merge / rebase / fast-forward only
 * push rejected after a rewrite → offer `--force-with-lease`
 * a failing commit hook keeps your message for the next attempt
+
+## Mouse and scrollbars
+
+Everything can be used with the mouse as well as the keyboard (turn it off under *Settings →
+Interface* if you prefer selecting text with the terminal; Shift+drag selects while it is on).
+
+| | |
+|---|---|
+| **click** | select a row · switch tab · focus a pane · pick the hunk under the pointer in a diff |
+| **double-click** | stage/unstage a file · zoom a commit · switch to a branch · open a conflicted file · edit a setting |
+| **wheel** | scroll the list or diff under the pointer without moving the selection (Shift+wheel scrolls diffs sideways) |
+| **scrollbar** | every list, diff, conflict document and long popup has one on its right edge: click to jump, drag to scroll |
+| **diff header** | click `w unified` / `z folded` to change the global diff options (the same as pressing `w` / `z`) |
+| **popups** | click an item in the branch switcher or a menu; click outside a list popup to dismiss it |
 
 ## Keys at a glance
 
@@ -74,6 +88,18 @@ identity settings and keeps your commit message for when you are back.
 
 ## Design notes
 
+* **Scrolling through history stays fast.** The log row already tells cGit the hash, author, date
+  and subject, so that is shown at once. The message body, file list and diff are fetched on a
+  background thread, but only after the selection has rested for 70 ms, so holding `j` starts no
+  git processes at all. Loaded commits are cached (revisiting is instant), stale results are
+  discarded, the next page of history is requested in the background, and only the rows that are
+  on screen are built on each frame. On a 3,000-commit test repository holding `j` went from
+  9.4 ms to 3.0 ms per step (the remainder is the redraw); on slower systems, where starting a
+  process is expensive, the difference is larger.
+* **Diff options are global, with shortcuts where you need them.** Layout and fold/full are one
+  setting each, stored once and used by every diff in every tab. The chips in each diff header and
+  the `w` / `z` keys are just shortcuts to those same settings.
+
 * **Side-by-side diffs** pair each run of removed lines with the lines that replace them; extra
   lines leave the other side blank. They apply to the Changes, History and Stashes tabs, fall
   back to unified under 70 columns, and are never used for conflicted (combined) diffs.
@@ -114,6 +140,8 @@ src/views/     one module per tab: state, key handling, drawing
 src/popup.rs   input / confirm / menu / message / help / commit popups
 src/switcher.rs  the branch switcher widget
 src/diffview.rs  reusable scrollable diff widget: unified + side-by-side, hunk selection
+src/hits.rs    clickable regions registered while drawing; src/mouse.rs turns events into actions
+src/listview.rs  virtualized list renderer + scrollbars; src/jobs.rs + src/cache.rs background loading
 src/app.rs     application state, refresh logic, command execution, error recovery
 ```
 
@@ -124,9 +152,10 @@ cargo test        # unit tests plus end-to-end flows against throw-away reposito
                   # (real merges, stashes, bare remotes, hooks); no network needed
 cargo test dump_screens -- --ignored --nocapture            # prints rendered screens
 cargo test dump_settings_screens -- --ignored --nocapture   # settings + side-by-side diff
+cargo test perf_history -- --ignored --nocapture            # history scrolling: inline vs background
 ```
 
 ## Not (yet) included
 
 Interactive rebase editing, line-level staging, blame/file history, submodule and worktree
-management, mouse support.
+management.

@@ -11,6 +11,8 @@ use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 use crate::action::{Action, GitCmd, switch_cmd};
 use crate::editor::Editor;
 use crate::git::{Branch, BranchKind};
+use crate::hits::{Hit, Hits, Pane};
+use crate::listview::draw_scrollbar;
 use crate::popup::Outcome;
 use crate::theme;
 use crate::util::{fuzzy_match, truncate, width};
@@ -181,6 +183,20 @@ impl Switcher {
         }
     }
 
+    /// A click on row `idx`: switch right away, like a branch list in a GUI.
+    pub fn click_row(&mut self, idx: usize) -> Outcome {
+        if idx >= self.row_count() {
+            return Outcome::Stay;
+        }
+        self.selected = idx;
+        self.choose()
+    }
+
+    /// Mouse wheel: move the highlight.
+    pub fn wheel(&mut self, delta: isize) {
+        self.move_by(delta);
+    }
+
     fn step(&mut self, d: isize) -> Outcome {
         self.move_by(d);
         Outcome::Stay
@@ -213,12 +229,13 @@ impl Switcher {
         Outcome::Stay
     }
 
-    pub fn render(&mut self, f: &mut Frame, area: Rect) {
+    pub fn render(&mut self, f: &mut Frame, area: Rect, hits: &mut Hits) {
         let popup = area.centered(
             Constraint::Length(area.width.min(96)),
             Constraint::Length(area.height.min(30)),
         );
         f.render_widget(Clear, popup);
+        hits.add(popup, Hit::Area(Pane::Switcher));
         let title = format!(" Switch branch · {} ", self.row_count());
         let block = Block::bordered()
             .title(Line::styled(
@@ -292,6 +309,25 @@ impl Switcher {
             self.offset = self.selected + 1 - self.list_height;
         }
         f.render_widget(SwitcherList { sw: self }, list);
+        let visible = self
+            .row_count()
+            .saturating_sub(self.offset)
+            .min(self.list_height);
+        for n in 0..visible {
+            hits.add(
+                Rect::new(list.x, list.y + n as u16, list.width, 1),
+                Hit::Row(Pane::Switcher, self.offset + n),
+            );
+        }
+        draw_scrollbar(
+            f,
+            hits,
+            Pane::Switcher,
+            popup,
+            self.row_count(),
+            self.list_height,
+            self.offset,
+        );
 
         // preview of the highlighted entry
         let preview_line = if self.selected < self.matches.len() {

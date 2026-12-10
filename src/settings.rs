@@ -101,6 +101,8 @@ pub struct Settings {
     pub ignore_whitespace: bool,
     pub context_lines: u8,
     pub tab_width: u8,
+    /// Capture the mouse (click, wheel, drag). Off lets the terminal select text again.
+    pub mouse: bool,
 }
 
 impl Default for Settings {
@@ -111,6 +113,7 @@ impl Default for Settings {
             ignore_whitespace: false,
             context_lines: 3,
             tab_width: 4,
+            mouse: true,
         }
     }
 }
@@ -145,6 +148,7 @@ impl Settings {
                     }
                 }
                 "ignore_whitespace" => s.ignore_whitespace = v == "true",
+                "mouse" => s.mouse = v != "false",
                 "context_lines" => {
                     if let Ok(n) = v.parse::<u8>() {
                         s.context_lines = n.clamp(1, 20);
@@ -168,12 +172,14 @@ impl Settings {
              unchanged_lines = {}\n\
              ignore_whitespace = {}\n\
              context_lines = {}\n\
-             tab_width = {}\n",
+             tab_width = {}\n\
+             mouse = {}\n",
             self.diff_layout.key(),
             self.unchanged.key(),
             self.ignore_whitespace,
             self.context_lines,
-            self.tab_width
+            self.tab_width,
+            self.mouse
         )
     }
 
@@ -215,6 +221,7 @@ mod tests {
             ignore_whitespace: true,
             context_lines: 8,
             tab_width: 2,
+            mouse: false,
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
     }

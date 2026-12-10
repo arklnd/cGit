@@ -1,10 +1,12 @@
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Margin, Rect};
+use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::widgets::{Block, Paragraph};
 
 use crate::git::diff::{Diff, LineKind};
+use crate::hits::{Hit, Hits, Pane};
+use crate::listview::draw_scrollbar;
 use crate::settings::{DiffLayout, Unchanged};
 use crate::theme;
 use crate::util::{slice_width, width};
@@ -96,6 +98,8 @@ pub struct DiffView {
     /// Viewport size of the last render.
     pub height: usize,
     pub width: usize,
+    /// The content area of the last render (for mapping clicks to lines).
+    pub inner: Rect,
     pub message: Option<String>,
     /// When set the text holds the whole file and is split into change blocks with this much
     /// context, so hunk navigation and staging keep working.
@@ -247,23 +251,51 @@ impl DiffView {
         }
     }
 
+    /// Jump to a position given as 0.0 (top) .. 1.0 (bottom), e.g. from the scrollbar.
+    pub fn set_scroll_ratio(&mut self, ratio: f64) {
+        self.scroll = (ratio.clamp(0.0, 1.0) * self.max_scroll() as f64).round() as usize;
+        self.sync_hunk_to_scroll();
+    }
+
+    /// Select the hunk shown at screen row `row` of the diff (a mouse click).
+    pub fn click_row(&mut self, row: usize) {
+        let line = self.to_line(self.scroll + row);
+        if let Some(i) = self
+            .diff
+            .hunks
+            .iter()
+            .position(|h| line >= h.start && line < h.end)
+        {
+            self.hunk = i;
+        }
+    }
+
     pub fn selected_patch(&self) -> Option<String> {
         self.diff.hunk_patch(self.hunk)
     }
 }
 
+/// Where a diff is drawn and what its clicks mean.
+pub struct DiffSlot<'a> {
+    pub hits: &'a mut Hits,
+    pub pane: Pane,
+}
+
 pub fn render(
     f: &mut Frame,
+    slot: DiffSlot,
     area: Rect,
     view: &mut DiffView,
     title: Line<'static>,
     focused: bool,
     opts: ViewOpts,
 ) {
+    let DiffSlot { hits, pane } = slot;
     let plain = Block::bordered();
     let inner = plain.inner(area);
     view.height = inner.height as usize;
     view.width = inner.width as usize;
+    view.inner = inner;
 
     // pick the layout first: it decides what `scroll` means
     let want_split = opts.layout == DiffLayout::SideBySide
@@ -276,29 +308,15 @@ pub fn render(
         view.scroll = view.to_row(top_line);
     }
 
-    // state label on the right, but only if it fits next to the title
     let title_w = title.width();
-    let mut block = Block::bordered()
+    let block = Block::bordered()
         .title(title)
         .border_style(theme::border(focused));
-    if !view.diff.is_empty() {
-        let layout = match (opts.layout, want_split) {
-            (DiffLayout::SideBySide, true) => "side-by-side",
-            (DiffLayout::SideBySide, false) => "unified (narrow)",
-            (DiffLayout::Unified, _) => "unified",
-        };
-        let candidates = [
-            format!(" {layout} · {} ", opts.unchanged.view_label()),
-            format!(" {layout} "),
-        ];
-        if let Some(label) = candidates
-            .into_iter()
-            .find(|c| title_w + width(c) + 4 <= view.width)
-        {
-            block = block.title_top(Line::styled(label, theme::muted()).right_aligned());
-        }
-    }
     f.render_widget(block, area);
+    hits.add(area, Hit::Area(pane));
+    if !view.diff.is_empty() {
+        draw_chips(f, hits, area, opts, want_split, title_w);
+    }
 
     if view.diff.is_empty() {
         let msg = view
@@ -326,20 +344,62 @@ pub fn render(
         unified_lines(view, inner.width as usize, focused, opts.tab_width)
     };
     f.render_widget(Paragraph::new(lines), inner);
+    draw_scrollbar(
+        f,
+        hits,
+        pane,
+        area,
+        view.display_len(),
+        view.height,
+        view.scroll,
+    );
+}
 
-    let total = view.display_len();
-    if total > view.height {
-        let mut sb = ScrollbarState::new(total.saturating_sub(view.height)).position(view.scroll);
-        f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None),
-            area.inner(Margin {
-                vertical: 1,
-                horizontal: 0,
-            }),
-            &mut sb,
+/// `w unified · z folded` on the top border. These are the same two global options as in the
+/// settings tab, offered here as shortcuts: click a chip or press its key.
+fn draw_chips(
+    f: &mut Frame,
+    hits: &mut Hits,
+    area: Rect,
+    opts: ViewOpts,
+    split_now: bool,
+    title_w: usize,
+) {
+    let layout = match (opts.layout, split_now) {
+        (DiffLayout::SideBySide, true) => "side-by-side",
+        (DiffLayout::SideBySide, false) => "unified (narrow)",
+        (DiffLayout::Unified, _) => "unified",
+    };
+    let first = format!("w {layout}");
+    let second = format!("z {}", opts.unchanged.view_label());
+    let room = (area.width as usize).saturating_sub(2);
+    for with_second in [true, false] {
+        let text_w = 1 + width(&first) + if with_second { 3 + width(&second) } else { 0 } + 1;
+        if title_w + text_w + 4 > room {
+            continue;
+        }
+        let x0 = area.x + area.width - 1 - text_w as u16;
+        let key = |k: &str| Span::styled(k.to_string(), Style::new().fg(theme::ACCENT));
+        let rest = |t: &str| Span::styled(t.to_string(), theme::muted());
+        let mut spans = vec![Span::raw(" "), key("w"), rest(&first[1..])];
+        let first_rect = Rect::new(x0 + 1, area.y, width(&first) as u16, 1);
+        hits.add(first_rect, Hit::Layout);
+        if with_second {
+            spans.push(rest(" · "));
+            spans.push(key("z"));
+            spans.push(rest(&second[1..]));
+            let x = x0 + 1 + width(&first) as u16 + 3;
+            hits.add(
+                Rect::new(x, area.y, width(&second) as u16, 1),
+                Hit::Unchanged,
+            );
+        }
+        spans.push(Span::raw(" "));
+        f.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(x0, area.y, text_w as u16, 1),
         );
+        return;
     }
 }
 
@@ -613,9 +673,14 @@ index 111..222 100644
 
     fn draw(view: &mut DiffView, w: u16, layout: DiffLayout) -> Vec<String> {
         let mut term = Terminal::new(TestBackend::new(w, 14)).unwrap();
+        let mut hits = Hits::default();
         term.draw(|f| {
             render(
                 f,
+                DiffSlot {
+                    hits: &mut hits,
+                    pane: Pane::ChangesDiff,
+                },
                 f.area(),
                 view,
                 Line::raw(" f.txt "),
@@ -816,12 +881,30 @@ index 111..222 100644
             tab_width: 4,
         };
         let draw_with = |term: &mut Terminal<TestBackend>, v: &mut DiffView, title: &str| {
-            term.draw(|f| render(f, f.area(), v, Line::raw(title.to_string()), true, opts))
-                .unwrap();
+            let mut hits = Hits::default();
+            let slot = DiffSlot {
+                hits: &mut hits,
+                pane: Pane::ChangesDiff,
+            };
+            term.draw(|f| {
+                render(
+                    f,
+                    slot,
+                    f.area(),
+                    v,
+                    Line::raw(title.to_string()),
+                    true,
+                    opts,
+                )
+            })
+            .unwrap();
             screen(term)[0].clone()
         };
         let short = draw_with(&mut term, &mut v, " a.rs ");
-        assert!(short.contains("unified · full file"), "{short}");
+        assert!(
+            short.contains("w unified") && short.contains("z full file"),
+            "{short}"
+        );
         let long_title = format!(" {} ", "very/long/path/".repeat(5));
         let long = draw_with(&mut term, &mut v, &long_title);
         assert!(long.contains("very/long/path/"));

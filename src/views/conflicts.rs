@@ -3,12 +3,14 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{ListItem, Paragraph, Wrap};
 
 use crate::action::{Action, GitCmd};
 use crate::app::{App, External};
 use crate::git::conflict::{ConflictDoc, Resolution, Segment, parse_conflicts};
 use crate::git::{FileEntry, RepoState};
+use crate::hits::{Hit, Pane};
+use crate::listview::{RowList, Scroll, draw_scrollbar, render_rows};
 use crate::popup::{ConfirmPopup, Popup};
 use crate::theme;
 use crate::views::{move_sel, pane_block, title};
@@ -28,13 +30,15 @@ pub struct DocState {
 #[derive(Default)]
 pub struct State {
     pub selected: usize,
-    pub list: ListState,
+    pub list_scroll: Scroll,
     pub focus: Focus,
     pub doc: Option<DocState>,
     pub loaded_path: Option<String>,
     pub hunk: usize,
     pub scroll: usize,
     pub height: usize,
+    /// Number of display lines of the open document, as of the last draw.
+    pub doc_total: usize,
     /// Scroll the selected hunk into view on the next draw.
     pub reveal: bool,
     /// Why there is no document for the selected file.
@@ -434,12 +438,24 @@ fn draw_list(app: &mut App, files: &[FileEntry], f: &mut Frame, area: Rect) {
     }
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let items: Vec<ListItem> = files
-        .iter()
-        .map(|e| {
-            let resolved = app
-                .conflicts
-                .doc
+    let spec = RowList {
+        pane: Pane::ConflictList,
+        outer: area,
+        inner,
+        total: files.len(),
+        row_h: 2,
+        selected: Some(app.conflicts.selected),
+        highlight: theme::selected(),
+    };
+    let doc = &app.conflicts.doc;
+    render_rows(
+        f,
+        &mut app.hits,
+        &spec,
+        &mut app.conflicts.list_scroll,
+        |i| {
+            let e = &files[i];
+            let resolved = doc
                 .as_ref()
                 .filter(|d| d.path == e.path)
                 .map(|d| {
@@ -450,7 +466,7 @@ fn draw_list(app: &mut App, files: &[FileEntry], f: &mut Frame, area: Rect) {
                     )
                 })
                 .unwrap_or_default();
-            ListItem::new(vec![
+            let item = ListItem::new(vec![
                 Line::from(vec![
                     Span::styled(" ⚠ ", Style::new().fg(theme::ERR)),
                     Span::raw(e.path.clone()),
@@ -459,14 +475,9 @@ fn draw_list(app: &mut App, files: &[FileEntry], f: &mut Frame, area: Rect) {
                     Span::styled(format!("     {}", e.conflict_label()), theme::muted()),
                     Span::styled(resolved, Style::new().fg(theme::OK)),
                 ]),
-            ])
-        })
-        .collect();
-    app.conflicts.list.select(Some(app.conflicts.selected));
-    f.render_stateful_widget(
-        List::new(items).highlight_style(theme::selected()),
-        inner,
-        &mut app.conflicts.list,
+            ]);
+            (item, Some(i))
+        },
     );
 }
 
@@ -479,9 +490,10 @@ fn clean(s: &str) -> String {
     s.replace('\t', "    ")
 }
 
-fn build_lines(doc: &ConflictDoc, selected: usize) -> (Vec<DLine>, Vec<usize>) {
+/// The display lines plus the line range `(start, end)` of every conflict.
+fn build_lines(doc: &ConflictDoc, selected: usize) -> (Vec<DLine>, Vec<(usize, usize)>) {
     let mut out: Vec<DLine> = Vec::new();
-    let mut starts = Vec::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut ci = 0;
     let bar = |sel: bool| {
         if sel {
@@ -503,7 +515,7 @@ fn build_lines(doc: &ConflictDoc, selected: usize) -> (Vec<DLine>, Vec<usize>) {
             }
             Segment::Conflict(c) => {
                 let sel = ci == selected;
-                starts.push(out.len());
+                let start = out.len();
                 let label = |text: String, fg: Color, bg: Color| {
                     Span::styled(
                         text,
@@ -615,11 +627,12 @@ fn build_lines(doc: &ConflictDoc, selected: usize) -> (Vec<DLine>, Vec<usize>) {
                         });
                     }
                 }
+                ranges.push((start, out.len()));
                 ci += 1;
             }
         }
     }
-    (out, starts)
+    (out, ranges)
 }
 
 fn draw_doc(app: &mut App, file: &FileEntry, f: &mut Frame, area: Rect) {
@@ -697,19 +710,37 @@ fn draw_doc(app: &mut App, file: &FileEntry, f: &mut Frame, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let (lines, starts) = build_lines(&ds.doc, app.conflicts.hunk);
+    let (lines, ranges) = build_lines(&ds.doc, app.conflicts.hunk);
     let st = &mut app.conflicts;
     st.height = inner.height as usize;
+    st.doc_total = lines.len();
     if st.reveal {
-        if let Some(&s) = starts.get(st.hunk) {
-            let end = starts.get(st.hunk + 1).copied().unwrap_or(lines.len());
-            if s < st.scroll || end > st.scroll + st.height {
-                st.scroll = s.saturating_sub(2);
-            }
+        if let Some(&(s, end)) = ranges.get(st.hunk)
+            && (s < st.scroll || end > st.scroll + st.height)
+        {
+            st.scroll = s.saturating_sub(2);
         }
         st.reveal = false;
     }
     st.scroll = st.scroll.min(lines.len().saturating_sub(st.height.max(1)));
+
+    // clicking a conflict selects it
+    let hits = &mut app.hits;
+    hits.add(area, Hit::Area(Pane::ConflictDoc));
+    let (top, bottom) = (st.scroll, st.scroll + st.height);
+    for (c, &(s, e)) in ranges.iter().enumerate() {
+        let (s, e) = (s.max(top), e.min(bottom));
+        if s < e {
+            let rect = Rect::new(
+                inner.x,
+                inner.y + (s - top) as u16,
+                inner.width,
+                (e - s) as u16,
+            );
+            hits.add(rect, Hit::Row(Pane::ConflictDoc, c));
+        }
+    }
+
     let visible: Vec<Line> = lines
         .into_iter()
         .skip(st.scroll)
@@ -720,6 +751,15 @@ fn draw_doc(app: &mut App, file: &FileEntry, f: &mut Frame, area: Rect) {
         })
         .collect();
     f.render_widget(Paragraph::new(visible), inner);
+    draw_scrollbar(
+        f,
+        hits,
+        Pane::ConflictDoc,
+        area,
+        st.doc_total,
+        st.height,
+        st.scroll,
+    );
 }
 
 #[cfg(test)]

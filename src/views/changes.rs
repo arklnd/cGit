@@ -3,11 +3,13 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{ListItem, Paragraph};
 
 use crate::action::{Action, GitCmd};
 use crate::app::{App, External, Tab};
-use crate::diffview::{self, DiffView};
+use crate::diffview::{self, DiffSlot, DiffView};
+use crate::hits::Pane;
+use crate::listview::{RowList, Scroll, render_rows};
 use crate::popup::{ConfirmPopup, InputPopup, Popup};
 use crate::theme;
 use crate::util::{shorten_left, width};
@@ -15,9 +17,9 @@ use crate::views::{move_sel, pane_block, title};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
-    Conflicts,
-    Staged,
-    Unstaged,
+    Conflicts = 0,
+    Staged = 1,
+    Unstaged = 2,
 }
 
 impl Section {
@@ -50,7 +52,7 @@ pub enum Focus {
 pub struct State {
     pub items: Vec<Item>,
     pub selected: usize,
-    pub list: ListState,
+    pub scroll: Scroll,
     pub diff: DiffView,
     pub focus: Focus,
     pub loaded: Option<(String, Section)>,
@@ -597,45 +599,70 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect) {
         return;
     }
 
-    let count = |s: Section| st.items.iter().filter(|i| i.section == s).count();
-    let mut rows: Vec<ListItem> = Vec::new();
-    let mut sel_row = None;
+    // header rows are display-only; `File(i)` is the i-th entry of `items`
+    #[derive(Clone, Copy)]
+    enum Row {
+        Header(Section),
+        File(usize),
+    }
+    let mut counts = [0usize; 3];
+    let mut display: Vec<Row> = Vec::with_capacity(st.items.len() + 3);
     let mut prev: Option<Section> = None;
     for (i, it) in st.items.iter().enumerate() {
+        counts[it.section as usize] += 1;
         if prev != Some(it.section) {
             prev = Some(it.section);
-            let color = match it.section {
-                Section::Conflicts => theme::ERR,
-                Section::Staged => theme::OK,
-                Section::Unstaged => theme::WARN,
-            };
-            let left = format!("▾ {} ({})", it.section.label(), count(it.section));
-            let hint = match it.section {
-                Section::Staged => "u unstage all",
-                Section::Unstaged => "a stage all",
-                Section::Conflicts => "",
-            };
-            let mut spans = vec![Span::styled(
-                left.clone(),
-                Style::new().fg(color).add_modifier(Modifier::BOLD),
-            )];
-            let room = (inner.width as usize).saturating_sub(width(&left) + width(hint) + 1);
-            if !hint.is_empty() && room >= 2 {
-                spans.push(Span::raw(" ".repeat(room)));
-                spans.push(Span::styled(hint, theme::muted()));
-            }
-            rows.push(ListItem::new(Line::from(spans)));
+            display.push(Row::Header(it.section));
         }
-        if i == st.selected {
-            sel_row = Some(rows.len());
-        }
-        rows.push(ListItem::new(item_line(it, inner.width as usize)));
+        display.push(Row::File(i));
     }
-    st.list.select(sel_row);
-    f.render_stateful_widget(
-        List::new(rows).highlight_style(theme::selected()),
+    let selected = display
+        .iter()
+        .position(|r| matches!(r, Row::File(i) if *i == st.selected));
+    let spec = RowList {
+        pane: Pane::ChangesList,
+        outer: area,
         inner,
-        &mut st.list,
+        total: display.len(),
+        row_h: 1,
+        selected,
+        highlight: theme::selected(),
+    };
+    let items = &st.items;
+    render_rows(
+        f,
+        &mut app.hits,
+        &spec,
+        &mut st.scroll,
+        |row| match display[row] {
+            Row::Header(section) => {
+                let color = match section {
+                    Section::Conflicts => theme::ERR,
+                    Section::Staged => theme::OK,
+                    Section::Unstaged => theme::WARN,
+                };
+                let left = format!("▾ {} ({})", section.label(), counts[section as usize]);
+                let hint = match section {
+                    Section::Staged => "u unstage all",
+                    Section::Unstaged => "a stage all",
+                    Section::Conflicts => "",
+                };
+                let mut spans = vec![Span::styled(
+                    left.clone(),
+                    Style::new().fg(color).add_modifier(Modifier::BOLD),
+                )];
+                let room = (inner.width as usize).saturating_sub(width(&left) + width(hint) + 1);
+                if !hint.is_empty() && room >= 2 {
+                    spans.push(Span::raw(" ".repeat(room)));
+                    spans.push(Span::styled(hint, theme::muted()));
+                }
+                (ListItem::new(Line::from(spans)), None)
+            }
+            Row::File(i) => (
+                ListItem::new(item_line(&items[i], inner.width as usize)),
+                Some(i),
+            ),
+        },
     );
 }
 
@@ -694,7 +721,11 @@ fn draw_diff(app: &mut App, f: &mut Frame, area: Rect) {
         }
         None => title("Diff", focused),
     };
-    diffview::render(f, area, &mut st.diff, ttl, focused, opts);
+    let slot = DiffSlot {
+        hits: &mut app.hits,
+        pane: Pane::ChangesDiff,
+    };
+    diffview::render(f, slot, area, &mut st.diff, ttl, focused, opts);
 }
 
 #[cfg(test)]

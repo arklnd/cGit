@@ -3,13 +3,16 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{ListItem, Paragraph, Wrap};
 
 use crate::action::{Action, GitCmd};
 use crate::app::{App, Tab};
 use crate::git::BranchKind;
 use crate::git::config::{ConfigScope, Identity, Remote};
+use crate::hits::Pane;
+use crate::listview::{RowList, Scroll, render_rows};
 use crate::popup::{ConfirmPopup, InputPopup, Popup};
+use crate::settings::Settings;
 use crate::settings::{CONTEXT_CHOICES, DiffLayout, TAB_CHOICES, Unchanged, cycle};
 use crate::theme;
 use crate::util::{shorten_left, truncate, width};
@@ -48,6 +51,7 @@ pub enum Row {
     IgnoreWhitespace,
     Context,
     TabWidth,
+    Mouse,
     Remote(usize),
     AddRemote,
 }
@@ -62,7 +66,7 @@ impl Row {
 pub struct State {
     /// Index into `rows()`.
     pub selected: usize,
-    pub list: ListState,
+    pub scroll: Scroll,
     pub identity: Identity,
     pub remotes: Vec<Remote>,
     /// Re-read git's configuration on the next `sync`.
@@ -83,6 +87,8 @@ pub fn rows(st: &State) -> Vec<Row> {
         Row::IgnoreWhitespace,
         Row::Context,
         Row::TabWidth,
+        Row::Header("Interface"),
+        Row::Mouse,
         Row::Header("Remotes"),
     ];
     r.extend((0..st.remotes.len()).map(Row::Remote));
@@ -94,6 +100,21 @@ fn selected_row(app: &App) -> Option<Row> {
     rows(&app.settings_view)
         .get(app.settings_view.selected)
         .cloned()
+}
+
+/// Rows that are toggles or choices: a single click changes them.
+pub fn is_option_row(st: &State, index: usize) -> bool {
+    matches!(
+        rows(st).get(index),
+        Some(
+            Row::Layout
+                | Row::Unchanged
+                | Row::IgnoreWhitespace
+                | Row::Context
+                | Row::TabWidth
+                | Row::Mouse
+        )
+    )
 }
 
 pub fn invalidate(app: &mut App) {
@@ -213,6 +234,7 @@ fn adjust(app: &mut App, row: &Row, dir: isize) {
         Row::IgnoreWhitespace => s.ignore_whitespace = !s.ignore_whitespace,
         Row::Context => s.context_lines = cycle(&CONTEXT_CHOICES, s.context_lines, dir),
         Row::TabWidth => s.tab_width = cycle(&TAB_CHOICES, s.tab_width, dir),
+        Row::Mouse => s.mouse = !s.mouse,
         _ => return,
     }
     app.update_settings(s);
@@ -395,17 +417,29 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect) {
         .map(|r| width(&r.name))
         .max()
         .unwrap_or(6);
-    let items: Vec<ListItem> = rows
-        .iter()
-        .map(|row| ListItem::new(row_line(app, row, inner.width as usize, name_w)))
-        .collect();
-    app.settings_view
-        .list
-        .select(Some(app.settings_view.selected));
-    f.render_stateful_widget(
-        List::new(items).highlight_style(theme::selected()),
+    let spec = RowList {
+        pane: Pane::Settings,
+        outer: area,
         inner,
-        &mut app.settings_view.list,
+        total: rows.len(),
+        row_h: 1,
+        selected: Some(app.settings_view.selected),
+        highlight: theme::selected(),
+    };
+    let ctx = Ctx {
+        settings: &app.settings,
+        identity: &app.settings_view.identity,
+        remotes: &app.settings_view.remotes,
+    };
+    render_rows(
+        f,
+        &mut app.hits,
+        &spec,
+        &mut app.settings_view.scroll,
+        |i| {
+            let item = ListItem::new(row_line(&ctx, &rows[i], inner.width as usize, name_w));
+            (item, rows[i].selectable().then_some(i))
+        },
     );
 }
 
@@ -413,9 +447,16 @@ fn label(text: &str, w: usize) -> Span<'static> {
     Span::styled(format!("{text:<w$}"), Style::new().fg(Color::Gray))
 }
 
-fn row_line(app: &App, row: &Row, w: usize, remote_name_w: usize) -> Line<'static> {
-    let s = &app.settings;
-    let id = &app.settings_view.identity;
+/// What a settings row needs to know to draw itself.
+struct Ctx<'a> {
+    settings: &'a Settings,
+    identity: &'a Identity,
+    remotes: &'a [Remote],
+}
+
+fn row_line(ctx: &Ctx, row: &Row, w: usize, remote_name_w: usize) -> Line<'static> {
+    let s = ctx.settings;
+    let id = ctx.identity;
     match row {
         Row::Header(t) => Line::styled(
             format!("▾ {t}"),
@@ -517,6 +558,18 @@ fn row_line(app: &App, row: &Row, w: usize, remote_name_w: usize) -> Line<'stati
                 Style::new().add_modifier(Modifier::BOLD),
             ),
         ]),
+        Row::Mouse => Line::from(vec![
+            Span::raw("   "),
+            label("Mouse support", 20),
+            if s.mouse {
+                Span::styled(
+                    "[x] on",
+                    Style::new().fg(theme::OK).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled("[ ] off", theme::muted())
+            },
+        ]),
         Row::TabWidth => Line::from(vec![
             Span::raw("   "),
             label("Tab width", 20),
@@ -526,7 +579,7 @@ fn row_line(app: &App, row: &Row, w: usize, remote_name_w: usize) -> Line<'stati
             ),
         ]),
         Row::Remote(i) => {
-            let Some(r) = app.settings_view.remotes.get(*i) else {
+            let Some(r) = ctx.remotes.get(*i) else {
                 return Line::raw("");
             };
             let used = 5 + remote_name_w;
@@ -595,6 +648,10 @@ fn draw_details(app: &App, f: &mut Frame, area: Rect) {
         }
         Row::Layout => {
             lines.push(bold("Diff layout"));
+            lines.push(Line::styled(
+                "Global: applies to every diff in every tab.",
+                Style::new().fg(theme::ACCENT),
+            ));
             lines.push(Line::raw(""));
             lines.push(Line::raw(
                 "Unified shows removed and added lines one after another.",
@@ -621,10 +678,15 @@ fn draw_details(app: &App, f: &mut Frame, area: Rect) {
             lines.extend(keys(&[
                 ("Enter h l", "switch"),
                 ("w", "switch from any tab"),
+                ("click", "the chip in any diff header"),
             ]));
         }
         Row::Unchanged => {
             lines.push(bold("Unchanged lines"));
+            lines.push(Line::styled(
+                "Global: applies to every diff in every tab.",
+                Style::new().fg(theme::ACCENT),
+            ));
             lines.push(Line::raw(""));
             lines.push(Line::raw(
                 "Fold shows the changes with a few lines of context. Everything else is folded away, and a marker tells you how many lines were left out.",
@@ -642,6 +704,7 @@ fn draw_details(app: &App, f: &mut Frame, area: Rect) {
             lines.extend(keys(&[
                 ("Enter h l", "switch"),
                 ("z", "switch from any tab"),
+                ("click", "the chip in any diff header"),
             ]));
         }
         Row::IgnoreWhitespace => {
@@ -671,6 +734,20 @@ fn draw_details(app: &App, f: &mut Frame, area: Rect) {
             ));
             lines.push(Line::raw(""));
             lines.extend(keys(&[("Enter l", "next"), ("h", "previous")]));
+        }
+        Row::Mouse => {
+            lines.push(bold("Mouse support"));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "Click to select, double-click to open, scroll with the wheel and drag the scrollbars.",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "While the mouse is captured your terminal cannot select text by itself. Hold Shift (Option on macOS) while dragging to select, or turn this off.",
+                theme::muted(),
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[("Enter", "toggle")]));
         }
         Row::TabWidth => {
             lines.push(bold("Tab width"));
@@ -977,14 +1054,14 @@ mod tests {
         r.sh(&["config", "user.useConfigOnly", "true"]);
         let mut app = open_settings(&r);
         // environment variables could still provide a name; only check what the config says
-        let line = row_line(&app, &Row::Summary, 100, 6);
+        let line = row_line(&ctx_of(&app), &Row::Summary, 100, 6);
         let text: String = line.spans.iter().map(|s| s.content.to_string()).collect();
         assert!(
             text.contains("No name configured") || text.contains("authored as"),
             "{text}"
         );
         app.settings_view.identity.effective_name = None;
-        let line = row_line(&app, &Row::Summary, 100, 6);
+        let line = row_line(&ctx_of(&app), &Row::Summary, 100, 6);
         let text: String = line.spans.iter().map(|s| s.content.to_string()).collect();
         assert!(text.contains("No name configured"), "{text}");
     }
@@ -1276,6 +1353,14 @@ mod tests {
                 .lines()
                 .any(|l| l.contains("beta") && l.contains("BETA CHANGED"))
         );
+    }
+
+    fn ctx_of(app: &App) -> Ctx<'_> {
+        Ctx {
+            settings: &app.settings,
+            identity: &app.settings_view.identity,
+            remotes: &app.settings_view.remotes,
+        }
     }
 
     fn numbered_file(total: usize, changed: &[usize]) -> (String, String) {

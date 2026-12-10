@@ -6,6 +6,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::{App, FlashKind, Tab};
 use crate::git::{BranchKind, RepoState};
+use crate::hits::Hit;
 use crate::theme;
 use crate::util::{truncate, width};
 use crate::views;
@@ -14,6 +15,7 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    app.hits.clear();
     let [header, tabs, body, status] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -35,7 +37,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_status(f, app, status);
 
     if let Some(p) = app.popup.as_mut() {
-        p.render(f, area);
+        app.hits.begin_modal();
+        app.hits.add(area, Hit::Backdrop);
+        p.render(f, area, &mut app.hits);
     }
 }
 
@@ -111,8 +115,9 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
+fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
     let mut spans: Vec<Span> = vec![Span::raw(" ")];
+    let mut x = area.x + 1;
     for (i, tab) in Tab::ALL.iter().enumerate() {
         let count = match tab {
             Tab::Changes => app
@@ -147,6 +152,11 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
         } else {
             Style::new().fg(Color::Gray)
         };
+        app.hits.add(
+            Rect::new(x, area.y, width(&label) as u16, 1),
+            Hit::Tab(*tab),
+        );
+        x += width(&label) as u16 + 1;
         spans.push(Span::styled(label, style));
         spans.push(Span::raw(" "));
     }
@@ -515,6 +525,51 @@ mod fold_screens {
         println!(
             "===== FULL FILE, 2nd change block selected with n\n{}",
             render(&mut app, 110, 22)
+        );
+    }
+}
+
+#[cfg(test)]
+mod scroll_screens {
+    use super::tests::render;
+    use super::*;
+    use crate::git::testutil::TestRepo;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    #[ignore = "prints screens for eyeballing: cargo test scroll_screens -- --ignored --nocapture"]
+    fn dump_scroll_screens() {
+        let r = TestRepo::new();
+        for i in 0..40 {
+            r.commit_file(
+                &format!("src/file{i}.rs"),
+                &format!("fn f{i}() {{}}\n"),
+                &format!("Commit number {i}"),
+            );
+        }
+        for i in 0..30 {
+            r.write(&format!("work/changed{i:02}.txt"), "x\n");
+        }
+        r.write("src/file3.rs", "fn f3() {\n    println!(\"edited\");\n}\n");
+        for b in 0..25 {
+            r.sh(&["branch", &format!("feature/topic-{b:02}")]);
+        }
+        let mut app = App::new(r.git.clone());
+        println!(
+            "===== CHANGES (30 untracked + 1 modified, scrollbars + chips)\n{}",
+            render(&mut app, 110, 18)
+        );
+        app.set_tab(Tab::History);
+        for _ in 0..6 {
+            app.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        }
+        println!("===== HISTORY (40 commits)\n{}", render(&mut app, 120, 20));
+        app.set_tab(Tab::Branches);
+        println!("===== BRANCHES (26)\n{}", render(&mut app, 110, 14));
+        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        println!(
+            "===== SWITCHER (26 branches)\n{}",
+            render(&mut app, 110, 18)
         );
     }
 }

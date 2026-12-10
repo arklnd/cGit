@@ -7,7 +7,7 @@ use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::action::{Action, GitCmd};
 use crate::app::App;
-use crate::diffview::{self, DiffView};
+use crate::diffview::{self, DiffView, ViewOpts};
 use crate::git::log::LogScope;
 use crate::git::{Commit, CommitFile, LogRow, RefKind, RefLabel};
 use crate::popup::{ConfirmPopup, InputPopup, MenuPopup, Popup};
@@ -62,7 +62,10 @@ pub fn selected_commit(st: &State) -> Option<&Commit> {
 }
 
 pub fn reload(app: &mut App) {
-    let keep = selected_commit(&app.history).map(|c| c.hash.clone());
+    // looking at the newest commit? keep following the tip after commits, pulls and checkouts
+    let keep = selected_commit(&app.history)
+        .filter(|_| app.history.selected > 0)
+        .map(|c| c.hash.clone());
     let limit = app.history.limit.max(PAGE);
     app.history.limit = limit;
     match app.git.log(&app.history.scope, limit, &app.remotes) {
@@ -432,15 +435,16 @@ fn diff_key(app: &mut App, key: KeyEvent) -> bool {
 // ------------------------------------------------------------------ drawing
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
+    let opts = app.view_opts();
     let st = &mut app.history;
     if st.zoom {
-        draw_detail(st, f, area);
+        draw_detail(st, f, area, opts);
     } else {
         let w = (area.width * 46 / 100).clamp(30.min(area.width), 100);
         let [left, right] =
             Layout::horizontal([Constraint::Length(w), Constraint::Min(10)]).areas(area);
         draw_graph(st, f, left);
-        draw_detail(st, f, right);
+        draw_detail(st, f, right, opts);
     }
 }
 
@@ -644,7 +648,7 @@ fn detail_info(c: &Commit, d: &Detail) -> Vec<Line<'static>> {
     lines
 }
 
-fn draw_detail(st: &mut State, f: &mut Frame, area: Rect) {
+fn draw_detail(st: &mut State, f: &mut Frame, area: Rect, opts: ViewOpts) {
     let (Some(commit), Some(detail)) = (selected_commit(st).cloned(), st.detail.as_ref()) else {
         f.render_widget(pane_block(title("Commit", false), false), area);
         return;
@@ -738,6 +742,7 @@ fn draw_detail(st: &mut State, f: &mut Frame, area: Rect) {
         &mut st.diff,
         title(format!("Diff — {name}"), diff_focus),
         diff_focus,
+        opts,
     );
 }
 

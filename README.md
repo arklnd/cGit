@@ -20,6 +20,7 @@ Requires `git` on your `PATH`. Press `?` inside the app for the key reference.
 | **2 History** | Commit graph drawn as a tree (`●` commits, `◆` merges, `◉` HEAD) with branch/tag/remote badges. Commit details, per-file diffs with `+/−` counts, zoom mode, search, all-branches vs current-branch scope, lazy loading of older commits. Checkout, branch here, tag, cherry-pick, revert, reset (soft/mixed/hard), copy hash. |
 | **3 Branches** | Local, remote and tag lists with ahead/behind, what is unique to each side, switch, create, rename, delete (local, remote, tag), merge (ff / no-ff / squash), rebase. |
 | **4 Stashes** | List, preview the diff, new stash (includes untracked files), apply, pop, drop, branch from stash. |
+| **6 Settings** | **Git identity**: view and edit `user.name` / `user.email` for *this repository* and *globally*, see which one wins, remove a value. **Diff options**: unified or **side-by-side** layout, ignore whitespace, context lines, tab width. **Remotes**: list, add, change URL, rename, remove, and fetch a single remote. |
 | **5 Conflicts** | Resolve each hunk with *current / incoming / both / neither*, undo, save and stage; take a whole side; keep/remove files for delete conflicts; continue, abort or skip the running merge, rebase, cherry-pick or revert. Conflicts found after any operation take you here automatically. |
 | **Branch switcher** (`b`) | Fuzzy-searchable popup with match highlighting, All/Local/Remote/Tags filters, ahead/behind and last-commit preview. Remote branches become tracking branches, and typing an unknown name offers *Create branch*. |
 
@@ -34,8 +35,8 @@ for new branches), open another repository (`O`), and helpful recoveries instead
 
 ## Keys at a glance
 
-Global: `1`-`5` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` pull · `P` push ·
-`r` refresh · `O` open repo · `?` help · `q` quit
+Global: `1`-`6` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` pull · `P` push ·
+`w` unified ⇄ side-by-side diff · `r` refresh · `O` open repo · `?` help · `q` quit
 
 | Changes | | History | |
 |---|---|---|---|
@@ -57,7 +58,30 @@ Global: `1`-`5` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` 
 | `e` | rename | `B` | branch from stash | `O` `T` | take whole side |
 | `/` | filter | | | `C` `A` `S` | continue / abort / skip |
 
+### Settings keys
+
+| | |
+|---|---|
+| `j` `k` | move between settings |
+| `Enter` | edit an identity value · toggle/cycle a diff option · fetch the selected remote |
+| `h` `l` | previous / next choice for context lines and tab width |
+| `e` | edit an identity value or a remote's URL |
+| `x` | remove an identity value from that scope |
+| `a` `R` `d` | add / rename / remove a remote |
+
+If a commit fails because git doesn't know who you are, cGit offers to jump straight to the
+identity settings and keeps your commit message for when you are back.
+
 ## Design notes
+
+* **Side-by-side diffs** pair each run of removed lines with the lines that replace them; extra
+  lines leave the other side blank. They apply to the Changes, History and Stashes tabs, fall
+  back to unified under 70 columns, and are never used for conflicted (combined) diffs.
+* **Identity and remotes are plain `git config` / `git remote` calls**, so nothing is stored
+  outside git. Display options live in their own small file:
+  `$CGIT_CONFIG`, else `$XDG_CONFIG_HOME/cgit/settings.conf`, else `~/.config/cgit/settings.conf`.
+* While *Ignore whitespace* is on, staging or discarding single hunks is disabled, because a hunk
+  produced with `-w` would not apply cleanly to the file.
 
 * **Backend is the `git` CLI**, not libgit2. Everything behaves exactly like your terminal git
   (hooks, config, credential helpers) and there is no C library to build. Output is parsed from
@@ -72,11 +96,12 @@ Global: `1`-`5` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` 
 ## Layout
 
 ```
-src/git/       git wrapper + parsers (status, log graph, branches, diff, conflict markers)
+src/git/       git wrapper + parsers (status, log graph, branches, diff, conflict markers, config)
+src/settings.rs  cGit's own display options and their file format
 src/views/     one module per tab: state, key handling, drawing
 src/popup.rs   input / confirm / menu / message / help / commit popups
 src/switcher.rs  the branch switcher widget
-src/diffview.rs  reusable scrollable diff widget with hunk selection
+src/diffview.rs  reusable scrollable diff widget: unified + side-by-side, hunk selection
 src/app.rs     application state, refresh logic, command execution, error recovery
 ```
 
@@ -85,7 +110,8 @@ src/app.rs     application state, refresh logic, command execution, error recove
 ```sh
 cargo test        # unit tests plus end-to-end flows against throw-away repositories
                   # (real merges, stashes, bare remotes, hooks); no network needed
-cargo test dump_screens -- --ignored --nocapture   # prints rendered screens
+cargo test dump_screens -- --ignored --nocapture            # prints rendered screens
+cargo test dump_settings_screens -- --ignored --nocapture   # settings + side-by-side diff
 ```
 
 ## Not (yet) included

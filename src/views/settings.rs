@@ -1,0 +1,1238 @@
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
+
+use crate::action::{Action, GitCmd};
+use crate::app::{App, Tab};
+use crate::git::BranchKind;
+use crate::git::config::{ConfigScope, Identity, Remote};
+use crate::popup::{ConfirmPopup, InputPopup, Popup};
+use crate::settings::{CONTEXT_CHOICES, DiffLayout, TAB_CHOICES, cycle};
+use crate::theme;
+use crate::util::{shorten_left, truncate, width};
+use crate::views::{pane_block, title};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Field {
+    Name,
+    Email,
+}
+
+impl Field {
+    fn key(self) -> &'static str {
+        match self {
+            Field::Name => "user.name",
+            Field::Email => "user.email",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Field::Name => "The name shown on your commits",
+            Field::Email => "The email shown on your commits (you@example.com)",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Row {
+    Header(&'static str),
+    /// "Commits are authored as ..." summary; not selectable.
+    Summary,
+    Identity(Field, ConfigScope),
+    Layout,
+    IgnoreWhitespace,
+    Context,
+    TabWidth,
+    Remote(usize),
+    AddRemote,
+}
+
+impl Row {
+    fn selectable(&self) -> bool {
+        !matches!(self, Row::Header(_) | Row::Summary)
+    }
+}
+
+#[derive(Default)]
+pub struct State {
+    /// Index into `rows()`.
+    pub selected: usize,
+    pub list: ListState,
+    pub identity: Identity,
+    pub remotes: Vec<Remote>,
+    /// Re-read git's configuration on the next `sync`.
+    pub dirty: bool,
+}
+
+pub fn rows(st: &State) -> Vec<Row> {
+    let mut r = vec![
+        Row::Header("Git identity"),
+        Row::Summary,
+        Row::Identity(Field::Name, ConfigScope::Local),
+        Row::Identity(Field::Email, ConfigScope::Local),
+        Row::Identity(Field::Name, ConfigScope::Global),
+        Row::Identity(Field::Email, ConfigScope::Global),
+        Row::Header("Diff"),
+        Row::Layout,
+        Row::IgnoreWhitespace,
+        Row::Context,
+        Row::TabWidth,
+        Row::Header("Remotes"),
+    ];
+    r.extend((0..st.remotes.len()).map(Row::Remote));
+    r.push(Row::AddRemote);
+    r
+}
+
+fn selected_row(app: &App) -> Option<Row> {
+    rows(&app.settings_view)
+        .get(app.settings_view.selected)
+        .cloned()
+}
+
+pub fn invalidate(app: &mut App) {
+    app.settings_view.dirty = true;
+}
+
+pub fn reload(app: &mut App) {
+    app.settings_view.identity = app.git.identity();
+    app.settings_view.remotes = app.git.remote_details();
+    app.settings_view.dirty = false;
+    normalize(app);
+}
+
+pub fn sync(app: &mut App) {
+    if app.settings_view.dirty {
+        reload(app);
+    }
+    normalize(app);
+}
+
+/// Keep the selection on a row that can actually be selected.
+fn normalize(app: &mut App) {
+    let rows = rows(&app.settings_view);
+    let st = &mut app.settings_view;
+    st.selected = st.selected.min(rows.len() - 1);
+    if rows[st.selected].selectable() {
+        return;
+    }
+    let forward = (st.selected..rows.len()).find(|&i| rows[i].selectable());
+    let backward = (0..st.selected).rev().find(|&i| rows[i].selectable());
+    st.selected = forward.or(backward).unwrap_or(0);
+}
+
+fn step(app: &mut App, dir: isize) {
+    let rows = rows(&app.settings_view);
+    let mut i = app.settings_view.selected as isize + dir;
+    while i >= 0 && (i as usize) < rows.len() {
+        if rows[i as usize].selectable() {
+            app.settings_view.selected = i as usize;
+            return;
+        }
+        i += dir;
+    }
+}
+
+pub fn on_key(app: &mut App, key: KeyEvent) -> bool {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return false;
+    }
+    let row = selected_row(app);
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => step(app, 1),
+        KeyCode::Char('k') | KeyCode::Up => step(app, -1),
+        KeyCode::Char('g') | KeyCode::Home => {
+            app.settings_view.selected = 0;
+            normalize(app);
+        }
+        KeyCode::Char('G') | KeyCode::End => {
+            app.settings_view.selected = usize::MAX;
+            normalize(app);
+        }
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            if let Some(row) = row {
+                activate(app, row);
+            }
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            if let Some(row) = row {
+                adjust(app, &row, 1);
+            }
+        }
+        KeyCode::Char('h') | KeyCode::Left => {
+            if let Some(row) = row {
+                adjust(app, &row, -1);
+            }
+        }
+        KeyCode::Char('e') => match row {
+            Some(Row::Identity(f, s)) => edit_identity(app, f, s),
+            Some(Row::Remote(i)) => edit_remote_url(app, i),
+            Some(Row::AddRemote) => add_remote(app),
+            Some(other) => adjust(app, &other, 1),
+            None => {}
+        },
+        KeyCode::Char('a') => add_remote(app),
+        KeyCode::Char('R') => {
+            if let Some(Row::Remote(i)) = row {
+                rename_remote(app, i);
+            } else {
+                app.flash_info("Select a remote to rename it");
+            }
+        }
+        KeyCode::Char('d') | KeyCode::Char('x') | KeyCode::Delete => match row {
+            Some(Row::Identity(f, s)) => unset_identity(app, f, s),
+            Some(Row::Remote(i)) => remove_remote(app, i),
+            _ => {}
+        },
+        _ => return false,
+    }
+    true
+}
+
+fn activate(app: &mut App, row: Row) {
+    match row {
+        Row::Identity(f, s) => edit_identity(app, f, s),
+        Row::Remote(i) => fetch_remote(app, i),
+        Row::AddRemote => add_remote(app),
+        other => adjust(app, &other, 1),
+    }
+}
+
+/// Change a display option (toggle or step through its choices).
+fn adjust(app: &mut App, row: &Row, dir: isize) {
+    let mut s = app.settings.clone();
+    match row {
+        Row::Layout => s.diff_layout = s.diff_layout.toggle(),
+        Row::IgnoreWhitespace => s.ignore_whitespace = !s.ignore_whitespace,
+        Row::Context => s.context_lines = cycle(&CONTEXT_CHOICES, s.context_lines, dir),
+        Row::TabWidth => s.tab_width = cycle(&TAB_CHOICES, s.tab_width, dir),
+        _ => return,
+    }
+    app.update_settings(s);
+}
+
+// ------------------------------------------------------------- identity
+
+fn edit_identity(app: &mut App, field: Field, scope: ConfigScope) {
+    let current = app
+        .settings_view
+        .identity
+        .value(field.key(), scope)
+        .unwrap_or("")
+        .to_string();
+    let key = field.key();
+    app.popup = Some(Popup::Input(InputPopup::new(
+        format!("{key} · {}", scope.label()),
+        field.hint(),
+        &current,
+        move |value| {
+            Action::Git(
+                GitCmd::new(
+                    format!("Set {key} to '{value}' ({})", scope.label()),
+                    &["config", scope.flag(), key],
+                )
+                .arg(value),
+            )
+        },
+    )));
+}
+
+fn unset_identity(app: &mut App, field: Field, scope: ConfigScope) {
+    let key = field.key();
+    if app.settings_view.identity.value(key, scope).is_none() {
+        app.flash_info(format!("{key} is not set for {}", scope.label()));
+        return;
+    }
+    let msg = match scope {
+        ConfigScope::Local => {
+            format!("Remove {key} from this repository?\n\nGit falls back to the global value.")
+        }
+        ConfigScope::Global => format!(
+            "Remove {key} from your global git configuration?\n\nThis affects every repository that does not set its own."
+        ),
+    };
+    app.popup = Some(Popup::Confirm(ConfirmPopup::new(
+        "Remove setting",
+        msg,
+        Action::Git(GitCmd::new(
+            format!("Removed {key} ({})", scope.label()),
+            &["config", scope.flag(), "--unset", key],
+        )),
+    )));
+}
+
+// -------------------------------------------------------------- remotes
+
+fn remote_at(app: &App, i: usize) -> Option<Remote> {
+    app.settings_view.remotes.get(i).cloned()
+}
+
+fn fetch_remote(app: &mut App, i: usize) {
+    let Some(r) = remote_at(app, i) else { return };
+    app.exec(Action::Git(
+        GitCmd::new(format!("Fetched '{}'", r.name), &["fetch", "--prune"])
+            .arg(r.name)
+            .net(),
+    ));
+}
+
+fn add_remote(app: &mut App) {
+    let suggestion = if app.settings_view.remotes.iter().any(|r| r.name == "origin") {
+        ""
+    } else {
+        "origin"
+    };
+    app.popup = Some(Popup::Input(InputPopup::new(
+        "Add remote",
+        "Name of the remote, for example origin or upstream",
+        suggestion,
+        |name| {
+            Action::Custom(Box::new(move |app: &mut App| {
+                let label_name = name.clone();
+                app.popup = Some(Popup::Input(InputPopup::new(
+                    format!("URL for '{name}'"),
+                    "https://host/owner/repo.git, git@host:owner/repo.git or a local path",
+                    "",
+                    move |url| {
+                        Action::Git(
+                            GitCmd::new(format!("Added remote '{label_name}'"), &["remote", "add"])
+                                .arg(label_name.clone())
+                                .arg(url),
+                        )
+                    },
+                )));
+            }))
+        },
+    )));
+}
+
+fn edit_remote_url(app: &mut App, i: usize) {
+    let Some(r) = remote_at(app, i) else { return };
+    let hint = if r.push_url != r.fetch_url {
+        "Changes the fetch URL (this remote also has a separate push URL)"
+    } else {
+        "Changes the fetch and push URL"
+    };
+    let name = r.name.clone();
+    app.popup = Some(Popup::Input(InputPopup::new(
+        format!("URL of '{}'", r.name),
+        hint,
+        &r.fetch_url,
+        move |url| {
+            Action::Git(
+                GitCmd::new(
+                    format!("Updated the URL of '{name}'"),
+                    &["remote", "set-url"],
+                )
+                .arg(name.clone())
+                .arg(url),
+            )
+        },
+    )));
+}
+
+fn rename_remote(app: &mut App, i: usize) {
+    let Some(r) = remote_at(app, i) else { return };
+    let old = r.name.clone();
+    app.popup = Some(Popup::Input(InputPopup::new(
+        format!("Rename '{}'", r.name),
+        "New name (remote branches and tracking settings are renamed too)",
+        &r.name,
+        move |new| {
+            Action::Git(
+                GitCmd::new(format!("Renamed '{old}' to '{new}'"), &["remote", "rename"])
+                    .arg(old.clone())
+                    .arg(new),
+            )
+        },
+    )));
+}
+
+fn remove_remote(app: &mut App, i: usize) {
+    let Some(r) = remote_at(app, i) else { return };
+    app.popup = Some(Popup::Confirm(
+        ConfirmPopup::new(
+            "Remove remote",
+            format!(
+                "Remove the remote '{}' ({})?\n\nIts remote-tracking branches are deleted locally; nothing changes on the server.",
+                r.name,
+                truncate(&r.fetch_url, 50)
+            ),
+            Action::Git(
+                GitCmd::new(format!("Removed remote '{}'", r.name), &["remote", "remove"]).arg(r.name),
+            ),
+        )
+        .danger(),
+    ));
+}
+
+// ------------------------------------------------------------- drawing
+
+pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(area);
+    draw_list(app, f, left);
+    draw_details(app, f, right);
+}
+
+fn draw_list(app: &mut App, f: &mut Frame, area: Rect) {
+    let block = pane_block(title("Settings", true), true);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let rows = rows(&app.settings_view);
+    let name_w = app
+        .settings_view
+        .remotes
+        .iter()
+        .map(|r| width(&r.name))
+        .max()
+        .unwrap_or(6);
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|row| ListItem::new(row_line(app, row, inner.width as usize, name_w)))
+        .collect();
+    app.settings_view
+        .list
+        .select(Some(app.settings_view.selected));
+    f.render_stateful_widget(
+        List::new(items).highlight_style(theme::selected()),
+        inner,
+        &mut app.settings_view.list,
+    );
+}
+
+fn label(text: &str, w: usize) -> Span<'static> {
+    Span::styled(format!("{text:<w$}"), Style::new().fg(Color::Gray))
+}
+
+fn row_line(app: &App, row: &Row, w: usize, remote_name_w: usize) -> Line<'static> {
+    let s = &app.settings;
+    let id = &app.settings_view.identity;
+    match row {
+        Row::Header(t) => Line::styled(
+            format!("▾ {t}"),
+            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Row::Summary => match (&id.effective_name, &id.effective_email) {
+            (Some((_, n)), Some((_, e))) => Line::from(vec![
+                Span::styled("  Commits are authored as  ", theme::muted()),
+                Span::styled(format!("{n} <{e}>"), Style::new().fg(theme::OK)),
+            ]),
+            (n, e) => {
+                let missing = match (n.is_none(), e.is_none()) {
+                    (true, true) => "name and email",
+                    (true, false) => "name",
+                    _ => "email",
+                };
+                Line::styled(
+                    format!("  ⚠ No {missing} configured: commits will fail until you set it"),
+                    Style::new().fg(theme::ERR).add_modifier(Modifier::BOLD),
+                )
+            }
+        },
+        Row::Identity(field, scope) => {
+            let value = id.value(field.key(), *scope);
+            let wins = id.effective(field.key()).is_some_and(|(sc, v)| {
+                Some(v.as_str()) == value
+                    && match scope {
+                        ConfigScope::Local => sc == "local",
+                        ConfigScope::Global => sc == "global",
+                    }
+            });
+            let value_span = match value {
+                Some(v) => Span::styled(
+                    truncate(v, w.saturating_sub(34)),
+                    Style::new().add_modifier(Modifier::BOLD),
+                ),
+                None => Span::styled("(not set)", theme::muted()),
+            };
+            Line::from(vec![
+                Span::styled(if wins { " ● " } else { "   " }, Style::new().fg(theme::OK)),
+                label(field.key(), 12),
+                label(scope.label(), 17),
+                value_span,
+            ])
+        }
+        Row::Layout => {
+            let radio = |on: bool, text: &str| {
+                if on {
+                    Span::styled(
+                        format!("(•) {text}  "),
+                        Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::styled(format!("( ) {text}  "), theme::muted())
+                }
+            };
+            Line::from(vec![
+                Span::raw("   "),
+                label("Diff layout", 20),
+                radio(s.diff_layout == DiffLayout::Unified, "Unified"),
+                radio(s.diff_layout == DiffLayout::SideBySide, "Side-by-side"),
+            ])
+        }
+        Row::IgnoreWhitespace => Line::from(vec![
+            Span::raw("   "),
+            label("Ignore whitespace", 20),
+            if s.ignore_whitespace {
+                Span::styled(
+                    "[x] on",
+                    Style::new().fg(theme::OK).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled("[ ] off", theme::muted())
+            },
+        ]),
+        Row::Context => Line::from(vec![
+            Span::raw("   "),
+            label("Context lines", 20),
+            Span::styled(
+                format!("‹ {} ›", s.context_lines),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Row::TabWidth => Line::from(vec![
+            Span::raw("   "),
+            label("Tab width", 20),
+            Span::styled(
+                format!("‹ {} ›", s.tab_width),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Row::Remote(i) => {
+            let Some(r) = app.settings_view.remotes.get(*i) else {
+                return Line::raw("");
+            };
+            let used = 5 + remote_name_w;
+            let url = shorten_left(&r.fetch_url, w.saturating_sub(used + 2));
+            Line::from(vec![
+                Span::raw("   "),
+                Span::styled(
+                    format!("{:<remote_name_w$}  ", r.name),
+                    Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(url),
+            ])
+        }
+        Row::AddRemote => Line::styled("   + Add a remote…", Style::new().fg(theme::OK)),
+    }
+}
+
+fn kv(k: &str, v: String) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{k:<12}"), theme::muted()),
+        Span::raw(v),
+    ])
+}
+
+fn keys(pairs: &[(&str, &str)]) -> Vec<Line<'static>> {
+    pairs
+        .iter()
+        .map(|(k, d)| {
+            Line::from(vec![
+                Span::styled(format!("{k:<10}"), Style::new().fg(theme::ACCENT)),
+                Span::raw(d.to_string()),
+            ])
+        })
+        .collect()
+}
+
+fn draw_details(app: &App, f: &mut Frame, area: Rect) {
+    let block = pane_block(title("About", false), false);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    let bold = |t: &str| Line::styled(t.to_string(), theme::bold());
+    let Some(row) = selected_row(app) else { return };
+    match row {
+        Row::Identity(field, scope) => {
+            let file = match scope {
+                ConfigScope::Local => app.git.git_dir.join("config"),
+                ConfigScope::Global => app.git.global_config_path(),
+            };
+            lines.push(bold(&format!("{} · {}", field.key(), scope.label())));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(match scope {
+                ConfigScope::Local => {
+                    "Used only in this repository and wins over the global value."
+                }
+                ConfigScope::Global => "Used by every repository that does not set its own value.",
+            }));
+            lines.push(Line::raw(""));
+            lines.push(kv("Stored in", file.display().to_string()));
+            if let Some((sc, v)) = app.settings_view.identity.effective(field.key()) {
+                lines.push(kv("In effect", format!("{v}  (from {sc})")));
+            }
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[("Enter", "edit"), ("x", "remove from this scope")]));
+        }
+        Row::Layout => {
+            lines.push(bold("Diff layout"));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "Unified shows removed and added lines one after another.",
+            ));
+            lines.push(Line::raw(
+                "Side-by-side puts the old version on the left and the new one on the right.",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled("Unified", theme::muted()));
+            lines.push(Line::styled("  -let x = 1;", Style::new().fg(Color::Red)));
+            lines.push(Line::styled("  +let x = 2;", Style::new().fg(Color::Green)));
+            lines.push(Line::styled("Side-by-side", theme::muted()));
+            lines.push(Line::from(vec![
+                Span::styled("  let x = 1;  ", Style::new().fg(Color::Red)),
+                Span::styled("│ ", theme::muted()),
+                Span::styled("let x = 2;", Style::new().fg(Color::Green)),
+            ]));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "Narrow panes (under 70 columns) and conflicted files always use unified.",
+                theme::muted(),
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[
+                ("Enter h l", "switch"),
+                ("w", "switch from any tab"),
+            ]));
+        }
+        Row::IgnoreWhitespace => {
+            lines.push(bold("Ignore whitespace"));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "Hides changes that only touch whitespace (git diff -w).",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "While this is on, staging or discarding single hunks is disabled because the hunks no longer match the file exactly.",
+                theme::muted(),
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[("Enter", "toggle")]));
+        }
+        Row::Context => {
+            lines.push(bold("Context lines"));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "Unchanged lines shown around every change (git diff -U<n>).",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(kv(
+                "Choices",
+                CONTEXT_CHOICES.map(|c| c.to_string()).join("  "),
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[("Enter l", "next"), ("h", "previous")]));
+        }
+        Row::TabWidth => {
+            lines.push(bold("Tab width"));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "How many columns a tab character takes in diffs.",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(kv("Choices", TAB_CHOICES.map(|c| c.to_string()).join("  ")));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[("Enter l", "next"), ("h", "previous")]));
+        }
+        Row::Remote(i) => {
+            if let Some(r) = app.settings_view.remotes.get(i) {
+                let prefix = format!("{}/", r.name);
+                let branches = app
+                    .branches
+                    .iter()
+                    .filter(|b| b.kind == BranchKind::Remote && b.name.starts_with(&prefix))
+                    .count();
+                lines.push(bold(&format!("Remote '{}'", r.name)));
+                lines.push(Line::raw(""));
+                lines.push(kv("Fetch URL", r.fetch_url.clone()));
+                lines.push(kv("Push URL", r.push_url.clone()));
+                lines.push(kv("Branches", format!("{branches} remote-tracking")));
+                if app
+                    .status
+                    .branch
+                    .upstream
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with(&prefix))
+                {
+                    lines.push(kv("Tracked by", "the current branch".into()));
+                }
+                lines.push(Line::raw(""));
+                lines.extend(keys(&[
+                    ("Enter", "fetch this remote"),
+                    ("e", "edit URL"),
+                    ("R", "rename"),
+                    ("d", "remove"),
+                    ("a", "add another"),
+                ]));
+            }
+        }
+        Row::AddRemote => {
+            lines.push(bold("Add a remote"));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "Connect this repository to a server so you can fetch, pull and push.",
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[("Enter", "add")]));
+        }
+        Row::Header(_) | Row::Summary => {}
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        match &app.settings_path {
+            Some(p) => format!("Display options are saved in {}", p.display()),
+            None => "Display options are not saved (no config directory)".to_string(),
+        },
+        theme::muted(),
+    ));
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        Rect::new(
+            inner.x + 1,
+            inner.y + 1,
+            inner.width.saturating_sub(2),
+            inner.height.saturating_sub(1),
+        ),
+    );
+}
+
+/// Used by the commit error handler to send people here.
+pub fn open(app: &mut App) {
+    app.set_tab(Tab::Settings);
+    if let Some(i) = rows(&app.settings_view)
+        .iter()
+        .position(|r| matches!(r, Row::Identity(Field::Name, ConfigScope::Global)))
+    {
+        app.settings_view.selected = i;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::testutil::{TestRepo, add_bare_origin, clone_of};
+    use crate::settings::Settings;
+    use ratatui::crossterm::event::KeyCode;
+    use std::time::{Duration, Instant};
+
+    fn key(app: &mut App, c: KeyCode) {
+        app.on_key(KeyEvent::new(c, KeyModifiers::NONE));
+    }
+
+    fn press(app: &mut App, c: char) {
+        key(app, KeyCode::Char(c));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, c);
+        }
+    }
+
+    fn clear_input(app: &mut App) {
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    }
+
+    fn wait(app: &mut App) {
+        let start = Instant::now();
+        while app.task.is_some() {
+            app.tick();
+            assert!(start.elapsed() < Duration::from_secs(30), "task timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn open_settings(r: &TestRepo) -> App {
+        let mut app = App::new(r.git.clone());
+        app.set_tab(Tab::Settings);
+        app
+    }
+
+    fn select(app: &mut App, wanted: Row) {
+        let i = rows(&app.settings_view)
+            .iter()
+            .position(|r| *r == wanted)
+            .unwrap_or_else(|| panic!("row {wanted:?} not found"));
+        app.settings_view.selected = i;
+    }
+
+    #[test]
+    fn selection_skips_headers_and_summary() {
+        let r = TestRepo::new();
+        let mut app = open_settings(&r);
+        let rows_now = rows(&app.settings_view);
+        assert!(rows_now[app.settings_view.selected].selectable());
+        press(&mut app, 'G');
+        assert_eq!(
+            rows(&app.settings_view)[app.settings_view.selected],
+            Row::AddRemote
+        );
+        press(&mut app, 'g');
+        assert!(matches!(
+            rows(&app.settings_view)[app.settings_view.selected],
+            Row::Identity(Field::Name, ConfigScope::Local)
+        ));
+        for _ in 0..20 {
+            press(&mut app, 'j');
+            assert!(rows(&app.settings_view)[app.settings_view.selected].selectable());
+        }
+    }
+
+    #[test]
+    fn edits_the_local_identity() {
+        let r = TestRepo::new();
+        let mut app = open_settings(&r);
+        select(&mut app, Row::Identity(Field::Name, ConfigScope::Local));
+        key(&mut app, KeyCode::Enter);
+        match &app.popup {
+            Some(Popup::Input(p)) => {
+                assert_eq!(p.editor.text(), "Test", "prefilled with the current value")
+            }
+            _ => panic!("expected an input popup"),
+        }
+        clear_input(&mut app);
+        type_text(&mut app, "Ada Lovelace");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(
+            r.git
+                .run(["config", "--local", "user.name"])
+                .unwrap()
+                .trim(),
+            "Ada Lovelace"
+        );
+        assert_eq!(
+            app.settings_view.identity.local_name.as_deref(),
+            Some("Ada Lovelace")
+        );
+        assert_eq!(
+            app.settings_view
+                .identity
+                .effective_name
+                .as_ref()
+                .map(|e| e.1.as_str()),
+            Some("Ada Lovelace")
+        );
+    }
+
+    #[test]
+    fn edits_the_global_identity_without_touching_the_repo() {
+        let r = TestRepo::new();
+        let mut app = open_settings(&r);
+        select(&mut app, Row::Identity(Field::Email, ConfigScope::Global));
+        key(&mut app, KeyCode::Enter);
+        type_text(&mut app, "ada@example.org");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(
+            r.git
+                .config_get(ConfigScope::Global, "user.email")
+                .as_deref(),
+            Some("ada@example.org")
+        );
+        assert_eq!(
+            r.git
+                .config_get(ConfigScope::Local, "user.email")
+                .as_deref(),
+            Some("test@example.com"),
+            "the local value is untouched and still wins"
+        );
+        assert!(
+            std::fs::read_to_string(r.global.path().join("gitconfig"))
+                .unwrap()
+                .contains("ada@example.org")
+        );
+    }
+
+    #[test]
+    fn removing_the_local_value_falls_back_to_global() {
+        let r = TestRepo::new();
+        r.git
+            .run(["config", "--global", "user.name", "Global Name"])
+            .unwrap();
+        let mut app = open_settings(&r);
+        select(&mut app, Row::Identity(Field::Name, ConfigScope::Local));
+        press(&mut app, 'x');
+        assert!(matches!(app.popup, Some(Popup::Confirm(_))));
+        press(&mut app, 'y');
+        assert_eq!(app.settings_view.identity.local_name, None);
+        assert_eq!(
+            app.settings_view.identity.effective_name,
+            Some(("global".into(), "Global Name".into()))
+        );
+
+        // removing something that is not set just says so
+        press(&mut app, 'x');
+        assert!(app.popup.is_none());
+        assert!(app.flash.as_ref().unwrap().text.contains("not set"));
+    }
+
+    #[test]
+    fn commit_without_identity_offers_to_open_settings() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "init");
+        r.sh(&["config", "user.useConfigOnly", "true"]);
+        r.git.config_unset(ConfigScope::Local, "user.name").unwrap();
+        r.git
+            .config_unset(ConfigScope::Local, "user.email")
+            .unwrap();
+        r.write("a.txt", "2\n");
+        let mut app = App::new(r.git.clone());
+        press(&mut app, 'a');
+        app.exec(Action::Commit {
+            message: "needs an author".into(),
+            amend: false,
+        });
+        assert!(
+            matches!(&app.popup, Some(Popup::Confirm(c)) if c.title.contains("who you are")),
+            "expected the identity prompt"
+        );
+        assert_eq!(app.commit_draft.as_deref(), Some("needs an author"));
+        press(&mut app, 'y');
+        assert_eq!(app.tab, Tab::Settings);
+        assert!(matches!(
+            rows(&app.settings_view)[app.settings_view.selected],
+            Row::Identity(Field::Name, ConfigScope::Global)
+        ));
+
+        // fix it and commit the kept message
+        key(&mut app, KeyCode::Enter);
+        type_text(&mut app, "Fixed Name");
+        key(&mut app, KeyCode::Enter);
+        select(&mut app, Row::Identity(Field::Email, ConfigScope::Global));
+        key(&mut app, KeyCode::Enter);
+        type_text(&mut app, "fixed@example.com");
+        key(&mut app, KeyCode::Enter);
+        app.set_tab(Tab::Changes);
+        press(&mut app, 'c');
+        match &app.popup {
+            Some(Popup::Commit(c)) => assert_eq!(c.editor.text(), "needs an author"),
+            _ => panic!("commit popup expected"),
+        }
+        app.exec(Action::Commit {
+            message: "needs an author".into(),
+            amend: false,
+        });
+        assert_eq!(
+            r.git
+                .run(["log", "-1", "--format=%an <%ae>"])
+                .unwrap()
+                .trim(),
+            "Fixed Name <fixed@example.com>"
+        );
+    }
+
+    #[test]
+    fn summary_line_warns_when_identity_is_missing() {
+        let r = TestRepo::new();
+        r.git.config_unset(ConfigScope::Local, "user.name").unwrap();
+        r.sh(&["config", "user.useConfigOnly", "true"]);
+        let mut app = open_settings(&r);
+        // environment variables could still provide a name; only check what the config says
+        let line = row_line(&app, &Row::Summary, 100, 6);
+        let text: String = line.spans.iter().map(|s| s.content.to_string()).collect();
+        assert!(
+            text.contains("No name configured") || text.contains("authored as"),
+            "{text}"
+        );
+        app.settings_view.identity.effective_name = None;
+        let line = row_line(&app, &Row::Summary, 100, 6);
+        let text: String = line.spans.iter().map(|s| s.content.to_string()).collect();
+        assert!(text.contains("No name configured"), "{text}");
+    }
+
+    #[test]
+    fn adds_a_remote_in_two_steps() {
+        let r = TestRepo::new();
+        let mut app = open_settings(&r);
+        press(&mut app, 'a');
+        match &app.popup {
+            Some(Popup::Input(p)) => assert_eq!(
+                p.editor.text(),
+                "origin",
+                "suggests origin when there is none"
+            ),
+            _ => panic!("name prompt expected"),
+        }
+        key(&mut app, KeyCode::Enter);
+        match &app.popup {
+            Some(Popup::Input(p)) => assert!(p.title.contains("origin")),
+            _ => panic!("url prompt expected"),
+        }
+        type_text(&mut app, "https://example.com/team/app.git");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.settings_view.remotes.len(), 1);
+        assert_eq!(
+            app.settings_view.remotes[0].fetch_url,
+            "https://example.com/team/app.git"
+        );
+        assert_eq!(app.remotes, vec!["origin".to_string()]);
+        assert_eq!(app.flash.as_ref().unwrap().text, "Added remote 'origin'");
+    }
+
+    #[test]
+    fn adding_a_duplicate_remote_shows_git_error() {
+        let r = TestRepo::new();
+        r.sh(&["remote", "add", "origin", "https://example.com/a.git"]);
+        let mut app = open_settings(&r);
+        press(&mut app, 'a');
+        clear_input(&mut app);
+        type_text(&mut app, "origin");
+        key(&mut app, KeyCode::Enter);
+        type_text(&mut app, "https://example.com/b.git");
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(&app.popup, Some(Popup::Message(m)) if m.text.contains("already exists")));
+    }
+
+    #[test]
+    fn edits_renames_and_removes_a_remote() {
+        let r = TestRepo::new();
+        r.sh(&["remote", "add", "origin", "https://example.com/a.git"]);
+        let mut app = open_settings(&r);
+        select(&mut app, Row::Remote(0));
+
+        press(&mut app, 'e');
+        match &app.popup {
+            Some(Popup::Input(p)) => assert_eq!(p.editor.text(), "https://example.com/a.git"),
+            _ => panic!("url prompt expected"),
+        }
+        clear_input(&mut app);
+        type_text(&mut app, "git@example.com:team/a.git");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.settings_view.remotes[0].fetch_url,
+            "git@example.com:team/a.git"
+        );
+        assert_eq!(
+            app.settings_view.remotes[0].push_url,
+            "git@example.com:team/a.git"
+        );
+
+        press(&mut app, 'R');
+        clear_input(&mut app);
+        type_text(&mut app, "upstream");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.settings_view.remotes[0].name, "upstream");
+        assert_eq!(app.remotes, vec!["upstream".to_string()]);
+
+        select(&mut app, Row::Remote(0));
+        press(&mut app, 'd');
+        assert!(matches!(app.popup, Some(Popup::Confirm(_))));
+        press(&mut app, 'y');
+        assert!(app.settings_view.remotes.is_empty());
+        assert!(app.remotes.is_empty());
+        assert!(
+            rows(&app.settings_view).contains(&Row::AddRemote),
+            "the add row stays available"
+        );
+    }
+
+    #[test]
+    fn enter_on_a_remote_fetches_it() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "init");
+        let bare = add_bare_origin(&r);
+        r.sh(&["push", "-q", "-u", "origin", "main"]);
+        let other = clone_of(&bare);
+        other.sh(&["switch", "-q", "-c", "topic"]);
+        other.commit_file("t.txt", "t\n", "topic");
+        other.sh(&["push", "-q", "-u", "origin", "topic"]);
+
+        let mut app = open_settings(&r);
+        select(&mut app, Row::Remote(0));
+        key(&mut app, KeyCode::Enter);
+        assert!(app.task.is_some(), "fetch runs in the background");
+        wait(&mut app);
+        assert!(app.branches.iter().any(|b| b.name == "origin/topic"));
+        assert_eq!(app.flash.as_ref().unwrap().text, "Fetched 'origin'");
+    }
+
+    #[test]
+    fn display_options_are_applied_and_saved() {
+        let r = TestRepo::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cgit").join("settings.conf");
+        let mut app = App::new_with(r.git.clone(), Settings::default(), Some(path.clone()));
+        app.set_tab(Tab::Settings);
+
+        select(&mut app, Row::Layout);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.settings.diff_layout, DiffLayout::SideBySide);
+        assert_eq!(Settings::load(&path).diff_layout, DiffLayout::SideBySide);
+
+        select(&mut app, Row::Context);
+        press(&mut app, 'l');
+        assert_eq!(app.settings.context_lines, 5);
+        assert_eq!(app.git.diff.context, 5, "git is asked for more context");
+        press(&mut app, 'h');
+        press(&mut app, 'h');
+        assert_eq!(app.settings.context_lines, 1);
+
+        select(&mut app, Row::TabWidth);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.settings.tab_width, 8);
+
+        select(&mut app, Row::IgnoreWhitespace);
+        key(&mut app, KeyCode::Enter);
+        assert!(app.git.diff.ignore_ws);
+
+        let saved = Settings::load(&path);
+        assert_eq!(saved, app.settings);
+
+        // a fresh start picks the saved values up
+        let again = App::new_with(r.git.clone(), Settings::load(&path), Some(path));
+        assert_eq!(again.git.diff.context, 1);
+        assert!(again.git.diff.ignore_ws);
+    }
+
+    #[test]
+    fn w_toggles_the_layout_from_any_tab() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "init");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.conf");
+        let mut app = App::new_with(r.git.clone(), Settings::default(), Some(path.clone()));
+        for tab in [Tab::Changes, Tab::History, Tab::Stashes] {
+            app.set_tab(tab);
+            let before = app.settings.diff_layout;
+            press(&mut app, 'w');
+            assert_ne!(app.settings.diff_layout, before);
+            assert!(app.flash.as_ref().unwrap().text.starts_with("Diff layout:"));
+            press(&mut app, 'w');
+            assert_eq!(app.settings.diff_layout, before);
+        }
+        assert_eq!(Settings::load(&path).diff_layout, DiffLayout::Unified);
+    }
+
+    #[test]
+    fn ignore_whitespace_hides_noise_and_protects_hunk_operations() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "one\ntwo\nthree\n", "init");
+        r.write("a.txt", "one \ntwo\nthree\n"); // whitespace only
+        let mut app = App::new(r.git.clone());
+        assert!(!app.changes.diff.diff.is_empty());
+
+        app.set_tab(Tab::Settings);
+        select(&mut app, Row::IgnoreWhitespace);
+        key(&mut app, KeyCode::Enter);
+        app.set_tab(Tab::Changes);
+        assert!(
+            app.changes.diff.diff.is_empty(),
+            "whitespace-only change is hidden"
+        );
+
+        // a real change shows up again, but hunk staging is refused while the filter is on
+        r.write("a.txt", "one \nTWO\nthree\n");
+        press(&mut app, 'r'); // manual refresh: the file's status line did not change, its content did
+        assert!(!app.changes.diff.diff.is_empty());
+        press(&mut app, 'l');
+        press(&mut app, ' ');
+        assert_eq!(app.status.staged_count(), 0);
+        assert!(
+            app.flash
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("Ignore whitespace")
+        );
+    }
+
+    #[test]
+    fn settings_screen_renders() {
+        let r = TestRepo::new();
+        r.sh(&[
+            "remote",
+            "add",
+            "origin",
+            "https://example.com/team/app.git",
+        ]);
+        let mut app = open_settings(&r);
+        let screen = render(&mut app, 130, 30);
+        for needle in [
+            "Git identity",
+            "Commits are authored as",
+            "user.name",
+            "this repository",
+            "Diff layout",
+            "Unified",
+            "Side-by-side",
+            "Ignore whitespace",
+            "Remotes",
+            "origin",
+            "https://example.com/team/app.git",
+            "+ Add a remote",
+            "6 Settings",
+        ] {
+            assert!(screen.contains(needle), "missing {needle:?} in:\n{screen}");
+        }
+        select(&mut app, Row::Remote(0));
+        let screen = render(&mut app, 130, 30);
+        assert!(screen.contains("Fetch URL") && screen.contains("fetch this remote"));
+        select(&mut app, Row::Layout);
+        let screen = render(&mut app, 130, 30);
+        assert!(screen.contains("let x = 1;") && screen.contains("Narrow panes"));
+    }
+
+    fn render(app: &mut App, w: u16, h: u16) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn side_by_side_shows_in_the_changes_tab_and_in_history() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "alpha\nbeta\ngamma\n", "init");
+        r.write("a.txt", "alpha\nBETA CHANGED\ngamma\n");
+        let mut app = App::new(r.git.clone());
+        press(&mut app, 'w');
+        assert_eq!(app.settings.diff_layout, DiffLayout::SideBySide);
+
+        let screen = render(&mut app, 140, 24);
+        let row = screen
+            .lines()
+            .find(|l| l.contains("beta") && l.contains("BETA CHANGED"))
+            .unwrap_or_else(|| panic!("old and new text should share a row:\n{screen}"));
+        assert!(row.find("beta").unwrap() < row.find("BETA CHANGED").unwrap());
+
+        // committed history uses the same viewer
+        press(&mut app, 'a');
+        app.exec(Action::Commit {
+            message: "change beta".into(),
+            amend: false,
+        });
+        app.set_tab(Tab::History);
+        let screen = render(&mut app, 160, 30);
+        assert!(
+            screen
+                .lines()
+                .any(|l| l.contains("beta") && l.contains("BETA CHANGED")),
+            "history diff is side-by-side too:\n{screen}"
+        );
+
+        // narrow terminals quietly use the unified layout
+        let narrow = render(&mut app, 80, 24);
+        assert!(
+            !narrow
+                .lines()
+                .any(|l| l.contains("beta") && l.contains("BETA CHANGED"))
+        );
+    }
+}

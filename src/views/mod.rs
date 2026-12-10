@@ -2,6 +2,7 @@ pub mod branches;
 pub mod changes;
 pub mod conflicts;
 pub mod history;
+pub mod settings;
 pub mod stashes;
 
 use ratatui::style::Style;

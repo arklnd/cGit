@@ -412,8 +412,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         "Global",
         &[
             (
-                "1-5 / H / L",
-                "switch tab (Changes, History, Branches, Stashes, Conflicts)",
+                "1-6 / H / L",
+                "switch tab (Changes, History, Branches, Stashes, Conflicts, Settings)",
             ),
             (
                 "b",
@@ -423,6 +423,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "f / p / P",
                 "fetch / pull / push (push sets upstream automatically)",
             ),
+            ("w", "toggle the diff layout: unified / side-by-side"),
             ("r", "refresh   (status also refreshes automatically)"),
             ("O", "open another repository"),
             ("?", "this help"),
@@ -498,6 +499,19 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("n", "new stash         a  apply (keep)"),
             ("Enter / o", "pop (apply and drop)      d  drop"),
             ("B", "create a branch from the stash"),
+        ],
+    ),
+    (
+        "Settings",
+        &[
+            ("j k", "move between settings"),
+            (
+                "Enter",
+                "edit a value / toggle an option / fetch the selected remote",
+            ),
+            ("h l", "previous / next choice for diff options"),
+            ("e  x", "edit / remove an identity value or remote URL"),
+            ("a", "add a remote       R  rename       d  remove"),
         ],
     ),
     (

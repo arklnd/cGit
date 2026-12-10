@@ -7,11 +7,13 @@ use anyhow::Result;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::action::{Action, GitCmd};
+use crate::diffview::ViewOpts;
 use crate::git::status::{Status, parse_status};
-use crate::git::{Branch, Git, RepoState, Stash};
+use crate::git::{Branch, DiffOpts, Git, RepoState, Stash};
 use crate::popup::{
     CommitPopup, ConfirmPopup, HelpPopup, InputPopup, MenuPopup, MessagePopup, Outcome, Popup,
 };
+use crate::settings::Settings;
 use crate::switcher::Switcher;
 use crate::views;
 
@@ -22,15 +24,17 @@ pub enum Tab {
     Branches,
     Stashes,
     Conflicts,
+    Settings,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Changes,
         Tab::History,
         Tab::Branches,
         Tab::Stashes,
         Tab::Conflicts,
+        Tab::Settings,
     ];
 
     pub fn index(self) -> usize {
@@ -44,6 +48,7 @@ impl Tab {
             Tab::Branches => "Branches",
             Tab::Stashes => "Stashes",
             Tab::Conflicts => "Conflicts",
+            Tab::Settings => "Settings",
         }
     }
 }
@@ -87,6 +92,10 @@ pub struct App {
     pub branch_view: views::branches::State,
     pub stash_view: views::stashes::State,
     pub conflicts: views::conflicts::State,
+    pub settings_view: views::settings::State,
+    pub settings: Settings,
+    /// Where `settings` is persisted; `None` keeps them in memory only.
+    pub settings_path: Option<PathBuf>,
 
     pub popup: Option<Popup>,
     pub flash: Option<Flash>,
@@ -101,7 +110,13 @@ pub struct App {
 const POLL_EVERY: Duration = Duration::from_secs(2);
 
 impl App {
+    /// An app with default display settings that are never written to disk.
+    #[cfg(test)]
     pub fn new(git: Git) -> App {
+        App::new_with(git, Settings::default(), None)
+    }
+
+    pub fn new_with(git: Git, settings: Settings, settings_path: Option<PathBuf>) -> App {
         let mut app = App {
             git,
             tab: Tab::Changes,
@@ -117,6 +132,9 @@ impl App {
             branch_view: Default::default(),
             stash_view: Default::default(),
             conflicts: Default::default(),
+            settings_view: Default::default(),
+            settings,
+            settings_path,
             popup: None,
             flash: None,
             task: None,
@@ -127,6 +145,7 @@ impl App {
             frame: 0,
         };
         app.history.limit = 300;
+        app.apply_settings();
         app.refresh_all();
         if app.status.conflict_count() > 0 {
             app.tab = Tab::Conflicts;
@@ -168,6 +187,9 @@ impl App {
     // --------------------------------------------------------- refreshing
 
     pub fn refresh_all(&mut self) {
+        views::settings::invalidate(self);
+        // a file can change on disk without its status changing: force the diff to be re-read
+        self.status_gen += 1;
         self.refresh_status();
         self.refresh_refs();
         self.refresh_stashes();
@@ -184,7 +206,7 @@ impl App {
             }
         };
         let state = self.git.repo_state();
-        if raw == self.status_raw && state == self.repo_state && self.status_gen > 0 {
+        if raw == self.status_raw && state == self.repo_state && !self.status_raw.is_empty() {
             return false;
         }
         self.status = parse_status(&raw);
@@ -224,7 +246,50 @@ impl App {
             Tab::Branches => views::branches::sync(self),
             Tab::Stashes => views::stashes::sync(self),
             Tab::Conflicts => views::conflicts::sync(self),
+            Tab::Settings => views::settings::sync(self),
         }
+    }
+
+    pub fn view_opts(&self) -> ViewOpts {
+        ViewOpts {
+            layout: self.settings.diff_layout,
+            tab_width: self.settings.tab_width as usize,
+        }
+    }
+
+    fn apply_settings(&mut self) {
+        self.git.diff = DiffOpts {
+            context: self.settings.context_lines,
+            ignore_ws: self.settings.ignore_whitespace,
+        };
+    }
+
+    /// Store new display settings, re-run the diffs that depend on them and save to disk.
+    pub fn update_settings(&mut self, new: Settings) {
+        let diff_changed = new.context_lines != self.settings.context_lines
+            || new.ignore_whitespace != self.settings.ignore_whitespace;
+        self.settings = new;
+        self.apply_settings();
+        if diff_changed {
+            self.changes.loaded = None;
+            self.changes.raw.clear();
+            self.history.diff_key = None;
+            self.stash_view.loaded = None;
+        }
+        if let Some(path) = &self.settings_path
+            && let Err(e) = self.settings.save(path)
+        {
+            self.flash_err(format!("Could not save settings: {e}"));
+        }
+        self.sync();
+    }
+
+    pub fn toggle_diff_layout(&mut self) {
+        let mut s = self.settings.clone();
+        s.diff_layout = s.diff_layout.toggle();
+        let label = s.diff_layout.label();
+        self.update_settings(s);
+        self.flash_info(format!("Diff layout: {label}"));
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
@@ -300,6 +365,7 @@ impl App {
             Tab::Branches => views::branches::on_key(self, key),
             Tab::Stashes => views::stashes::on_key(self, key),
             Tab::Conflicts => views::conflicts::on_key(self, key),
+            Tab::Settings => views::settings::on_key(self, key),
         };
         if !handled {
             self.global_key(key);
@@ -332,7 +398,8 @@ impl App {
                 }
             }
             KeyCode::Char('?') => self.popup = Some(Popup::Help(HelpPopup { scroll: 0 })),
-            KeyCode::Char(c @ '1'..='5') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
+            KeyCode::Char(c @ '1'..='6') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
+            KeyCode::Char('w') => self.toggle_diff_layout(),
             KeyCode::Char('H') => {
                 let i = (self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len();
                 self.set_tab(Tab::ALL[i]);
@@ -477,6 +544,7 @@ impl App {
                 views::branches::rebuild(self);
             }
             Action::HistorySearch(q) => views::history::search(self, q),
+            Action::Custom(f) => f(self),
             Action::ApplyPatch {
                 label,
                 patch,
@@ -542,7 +610,21 @@ impl App {
             }
             Err(e) => {
                 self.commit_draft = Some(message);
-                self.error_popup("Commit failed", e);
+                let text = e.to_string();
+                let unknown_identity = text.contains("Please tell me who you are")
+                    || text.contains("Author identity unknown")
+                    || text.contains("unable to auto-detect")
+                    || text.contains("auto-detection is disabled")
+                    || text.contains("empty ident name");
+                if unknown_identity {
+                    self.popup = Some(Popup::Confirm(ConfirmPopup::new(
+                        "Git does not know who you are",
+                        "Commits need an author name and email.\n\nOpen Settings to set them? Your commit message is kept.",
+                        Action::Custom(Box::new(views::settings::open)),
+                    )));
+                } else {
+                    self.error_popup("Commit failed", text);
+                }
             }
         }
     }
@@ -676,7 +758,7 @@ impl App {
         match Git::discover(&expanded) {
             Ok(git) => {
                 let name = git.name();
-                *self = App::new(git);
+                *self = App::new_with(git, self.settings.clone(), self.settings_path.clone());
                 self.flash_ok(format!("Opened {name}"));
             }
             Err(e) => self.error_popup("Cannot open repository", e),

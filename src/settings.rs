@@ -1,0 +1,197 @@
+//! cGit's own preferences (how diffs are shown). Stored in a tiny `key = value` file,
+//! separate from git's configuration.
+
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DiffLayout {
+    #[default]
+    Unified,
+    SideBySide,
+}
+
+impl DiffLayout {
+    pub fn toggle(self) -> DiffLayout {
+        match self {
+            DiffLayout::Unified => DiffLayout::SideBySide,
+            DiffLayout::SideBySide => DiffLayout::Unified,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DiffLayout::Unified => "Unified",
+            DiffLayout::SideBySide => "Side-by-side",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            DiffLayout::Unified => "unified",
+            DiffLayout::SideBySide => "side-by-side",
+        }
+    }
+
+    fn parse(s: &str) -> Option<DiffLayout> {
+        match s {
+            "unified" => Some(DiffLayout::Unified),
+            "side-by-side" | "split" => Some(DiffLayout::SideBySide),
+            _ => None,
+        }
+    }
+}
+
+pub const CONTEXT_CHOICES: [u8; 5] = [1, 3, 5, 8, 12];
+pub const TAB_CHOICES: [u8; 3] = [2, 4, 8];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub diff_layout: DiffLayout,
+    pub ignore_whitespace: bool,
+    pub context_lines: u8,
+    pub tab_width: u8,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            diff_layout: DiffLayout::Unified,
+            ignore_whitespace: false,
+            context_lines: 3,
+            tab_width: 4,
+        }
+    }
+}
+
+/// Step through `choices` starting from `current` (wrapping around).
+pub fn cycle(choices: &[u8], current: u8, dir: isize) -> u8 {
+    let i = choices.iter().position(|c| *c == current).unwrap_or(0) as isize;
+    choices[(i + dir).rem_euclid(choices.len() as isize) as usize]
+}
+
+impl Settings {
+    pub fn parse(text: &str) -> Settings {
+        let mut s = Settings::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let (k, v) = (k.trim(), v.trim());
+            match k {
+                "diff_layout" => {
+                    if let Some(l) = DiffLayout::parse(v) {
+                        s.diff_layout = l;
+                    }
+                }
+                "ignore_whitespace" => s.ignore_whitespace = v == "true",
+                "context_lines" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        s.context_lines = n.clamp(1, 20);
+                    }
+                }
+                "tab_width" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        s.tab_width = n.clamp(1, 16);
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn serialize(&self) -> String {
+        format!(
+            "# cGit settings (edited from the Settings tab)\n\
+             diff_layout = {}\n\
+             ignore_whitespace = {}\n\
+             context_lines = {}\n\
+             tab_width = {}\n",
+            self.diff_layout.key(),
+            self.ignore_whitespace,
+            self.context_lines,
+            self.tab_width
+        )
+    }
+
+    /// `$CGIT_CONFIG`, else `$XDG_CONFIG_HOME/cgit/settings.conf`, else `~/.config/cgit/settings.conf`.
+    pub fn default_path() -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("CGIT_CONFIG") {
+            return Some(PathBuf::from(p));
+        }
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        Some(base.join("cgit").join("settings.conf"))
+    }
+
+    pub fn load(path: &Path) -> Settings {
+        std::fs::read_to_string(path)
+            .map(|t| Settings::parse(&t))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, self.serialize())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_through_text() {
+        let s = Settings {
+            diff_layout: DiffLayout::SideBySide,
+            ignore_whitespace: true,
+            context_lines: 8,
+            tab_width: 2,
+        };
+        assert_eq!(Settings::parse(&s.serialize()), s);
+    }
+
+    #[test]
+    fn tolerates_junk_and_clamps_values() {
+        let s = Settings::parse(
+            "# comment\n\nnonsense\ndiff_layout = diagonal\ncontext_lines = 250\ntab_width = 0\nunknown = 1\nignore_whitespace = true\n",
+        );
+        assert_eq!(s.diff_layout, DiffLayout::Unified);
+        assert_eq!(s.context_lines, 20);
+        assert_eq!(s.tab_width, 1);
+        assert!(s.ignore_whitespace);
+    }
+
+    #[test]
+    fn missing_file_gives_defaults_and_save_creates_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("cgit").join("settings.conf");
+        assert_eq!(Settings::load(&path), Settings::default());
+        let s = Settings {
+            diff_layout: DiffLayout::SideBySide,
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), s);
+    }
+
+    #[test]
+    fn cycling_wraps_around() {
+        assert_eq!(cycle(&CONTEXT_CHOICES, 3, 1), 5);
+        assert_eq!(cycle(&CONTEXT_CHOICES, 12, 1), 1);
+        assert_eq!(cycle(&CONTEXT_CHOICES, 1, -1), 12);
+        assert_eq!(
+            cycle(&TAB_CHOICES, 7, 1),
+            4,
+            "unknown values restart from the first choice"
+        );
+    }
+}

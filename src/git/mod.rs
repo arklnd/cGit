@@ -5,6 +5,7 @@
 //! config, credential helpers, ...).
 
 pub mod branches;
+pub mod config;
 pub mod conflict;
 pub mod diff;
 pub mod log;
@@ -24,6 +25,25 @@ pub use model::*;
 pub struct Git {
     pub root: PathBuf,
     pub git_dir: PathBuf,
+    pub diff: DiffOpts,
+    /// Replaces `~/.gitconfig` for every command (used by tests to stay isolated).
+    pub config_global: Option<PathBuf>,
+}
+
+/// How diffs are requested from git; driven by the settings tab.
+#[derive(Clone, Copy, Debug)]
+pub struct DiffOpts {
+    pub context: u8,
+    pub ignore_ws: bool,
+}
+
+impl Default for DiffOpts {
+    fn default() -> DiffOpts {
+        DiffOpts {
+            context: 3,
+            ignore_ws: false,
+        }
+    }
 }
 
 pub struct Output {
@@ -74,6 +94,8 @@ impl Git {
         Ok(Git {
             root: PathBuf::from(root),
             git_dir: PathBuf::from(git_dir),
+            diff: DiffOpts::default(),
+            config_global: None,
         })
     }
 
@@ -98,10 +120,28 @@ impl Git {
             .env_remove("LC_ALL")
             .env_remove("LANGUAGE")
             .env("LC_MESSAGES", "C");
+        if let Some(global) = &self.config_global {
+            c.env("GIT_CONFIG_GLOBAL", global)
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+        }
         c.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         c
+    }
+
+    /// `diff` plus the user's display options, followed by `extra`.
+    fn diff_args(&self, extra: &[&str]) -> Vec<String> {
+        let mut args = vec![
+            "diff".to_string(),
+            "--no-ext-diff".to_string(),
+            format!("-U{}", self.diff.context),
+        ];
+        if self.diff.ignore_ws {
+            args.push("-w".to_string());
+        }
+        args.extend(extra.iter().map(|s| s.to_string()));
+        args
     }
 
     pub fn exec<I, S>(&self, args: I, stdin: Option<&str>, network: bool) -> Result<Output>
@@ -271,37 +311,29 @@ impl Git {
     // ----- diffs ----------------------------------------------------------
 
     pub fn diff_worktree(&self, path: &str, orig: Option<&str>, staged: bool) -> Result<String> {
-        let mut args = vec!["diff", "--no-ext-diff", "-M"];
+        let mut args = self.diff_args(&["-M"]);
         if staged {
-            args.push("--cached");
+            args.push("--cached".to_string());
         }
-        args.push("--");
+        args.push("--".to_string());
         if let Some(o) = orig {
-            args.push(o);
+            args.push(o.to_string());
         }
-        args.push(path);
+        args.push(path.to_string());
         self.run(args)
     }
 
     pub fn diff_untracked(&self, path: &str) -> Result<String> {
         // `--no-index` exits with 1 when the files differ, which is what we want.
-        let out = self.exec(
-            [
-                "diff",
-                "--no-index",
-                "--no-ext-diff",
-                "--",
-                "/dev/null",
-                path,
-            ],
-            None,
-            false,
-        )?;
+        let mut args = self.diff_args(&["--no-index", "--", "/dev/null", path]);
+        // `--no-index` has no use for rename detection; `diff_args` already put the flags first
+        args.retain(|a| a != "-M");
+        let out = self.exec(args, None, false)?;
         Ok(out.stdout)
     }
 
     pub fn diff_conflicted(&self, path: &str) -> Result<String> {
-        self.run(["diff", "--no-ext-diff", "--", path])
+        self.run(self.diff_args(&["--", path]))
     }
 
     // ----- stash ----------------------------------------------------------
@@ -330,17 +362,22 @@ impl Git {
     }
 
     pub fn stash_diff(&self, refname: &str) -> Result<String> {
-        match self.run([
-            "stash",
-            "show",
-            "-p",
-            "--include-untracked",
-            "--format=",
-            refname,
-        ]) {
-            Ok(s) => Ok(s),
-            Err(_) => self.run(["stash", "show", "-p", "--format=", refname]),
+        let mut base = vec![
+            "stash".to_string(),
+            "show".to_string(),
+            "-p".to_string(),
+            "--format=".to_string(),
+            format!("-U{}", self.diff.context),
+        ];
+        if self.diff.ignore_ws {
+            base.push("-w".to_string());
         }
+        let mut with_untracked = base.clone();
+        with_untracked.push("--include-untracked".to_string());
+        with_untracked.push(refname.to_string());
+        base.push(refname.to_string());
+        // `--include-untracked` needs a recent git; fall back to tracked changes only
+        self.run(with_untracked).or_else(|_| self.run(base))
     }
 
     // ----- commits --------------------------------------------------------
@@ -420,13 +457,13 @@ impl Git {
         file: Option<&CommitFile>,
     ) -> Result<String> {
         let base = self.commit_base(parents);
-        let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "-M", &base, hash];
+        let mut args = self.diff_args(&["-M", &base, hash]);
         if let Some(f) = file {
-            args.push("--");
+            args.push("--".to_string());
             if let Some(o) = &f.old_path {
-                args.push(o);
+                args.push(o.clone());
             }
-            args.push(&f.path);
+            args.push(f.path.clone());
         }
         self.run(args)
     }
@@ -448,6 +485,8 @@ pub mod testutil {
     pub struct TestRepo {
         pub dir: TempDir,
         pub git: Git,
+        /// Holds the isolated global git config for `git`.
+        pub global: TempDir,
     }
 
     impl TestRepo {
@@ -458,8 +497,10 @@ pub mod testutil {
             sh(path, &["config", "user.name", "Test"]);
             sh(path, &["config", "user.email", "test@example.com"]);
             sh(path, &["config", "commit.gpgsign", "false"]);
-            let git = Git::discover(path).unwrap();
-            TestRepo { dir, git }
+            let global = tempfile::tempdir().unwrap();
+            let mut git = Git::discover(path).unwrap();
+            git.config_global = Some(global.path().join("gitconfig"));
+            TestRepo { dir, git, global }
         }
 
         pub fn write(&self, name: &str, content: &str) {
@@ -506,8 +547,10 @@ pub mod testutil {
         sh(dir.path(), &["config", "user.name", "Other"]);
         sh(dir.path(), &["config", "user.email", "other@example.com"]);
         sh(dir.path(), &["config", "commit.gpgsign", "false"]);
-        let git = Git::discover(dir.path()).unwrap();
-        TestRepo { dir, git }
+        let global = tempfile::tempdir().unwrap();
+        let mut git = Git::discover(dir.path()).unwrap();
+        git.config_global = Some(global.path().join("gitconfig"));
+        TestRepo { dir, git, global }
     }
 
     pub fn sh(dir: &Path, args: &[&str]) {

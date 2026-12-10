@@ -32,6 +32,8 @@ pub struct Diff {
     pub lines: Vec<DiffLine>,
     pub hunks: Vec<Hunk>,
     pub truncated: bool,
+    /// A combined diff (`@@@`, shown for conflicted files); it has no old/new halves.
+    pub combined: bool,
 }
 
 const MAX_LINES: usize = 40_000;
@@ -60,6 +62,7 @@ impl Diff {
             if raw.starts_with("@@") {
                 in_hunk = true;
                 prefix = raw.chars().take_while(|c| *c == '@').count() - 1;
+                diff.combined |= prefix > 1;
                 let (o, n) = parse_hunk_header(raw);
                 old_no = o;
                 new_no = n;

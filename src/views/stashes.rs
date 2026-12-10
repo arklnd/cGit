@@ -266,7 +266,8 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         }
         None => title("Diff", focused),
     };
-    diffview::render(f, right, &mut app.stash_view.diff, ttl, focused);
+    let opts = app.view_opts();
+    diffview::render(f, right, &mut app.stash_view.diff, ttl, focused, opts);
 }
 
 #[cfg(test)]

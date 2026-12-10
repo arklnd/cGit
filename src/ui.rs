@@ -30,6 +30,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Branches => views::branches::draw(app, f, body),
         Tab::Stashes => views::stashes::draw(app, f, body),
         Tab::Conflicts => views::conflicts::draw(app, f, body),
+        Tab::Settings => views::settings::draw(app, f, body),
     }
     draw_status(f, app, status);
 
@@ -127,7 +128,7 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
                 .iter()
                 .filter(|b| b.kind == BranchKind::Local)
                 .count(),
-            Tab::History => 0,
+            Tab::History | Tab::Settings => 0,
         };
         let suffix = if count > 0 {
             format!(" ({count})")
@@ -212,6 +213,15 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ],
             stashes::Focus::Diff => vec![("j/k", "scroll"), ("Esc", "back")],
         },
+        Tab::Settings => vec![
+            ("Enter", "edit/toggle"),
+            ("h/l", "change"),
+            ("a", "add remote"),
+            ("e", "edit"),
+            ("R", "rename"),
+            ("d", "remove"),
+            ("w", "diff layout"),
+        ],
         Tab::Conflicts => match app.conflicts.focus {
             conflicts::Focus::List => vec![
                 ("Enter", "open"),
@@ -439,5 +449,37 @@ mod screens {
             scroll: 0,
         }));
         println!("===== HELP\n{}", render(&mut app, 120, 24));
+    }
+}
+
+#[cfg(test)]
+mod settings_screens {
+    use super::tests::render;
+    use super::*;
+    use crate::git::testutil::TestRepo;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    #[ignore = "prints screens for eyeballing: cargo test settings_screens -- --ignored --nocapture"]
+    fn dump_settings_screens() {
+        let r = TestRepo::new();
+        r.sh(&["remote", "add", "origin", "git@github.com:team/cgit.git"]);
+        r.sh(&[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/someone/cgit.git",
+        ]);
+        r.git
+            .run(["config", "--global", "user.name", "Global Person"])
+            .unwrap();
+        r.commit_file("src/lib.rs", "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\nfn main() {\n    println!(\"hi\");\n}\n", "init");
+        r.write("src/lib.rs", "fn add(a: i64, b: i64) -> i64 {\n    a.checked_add(b).unwrap()\n}\n\nfn main() {\n    println!(\"hi\");\n    println!(\"bye\");\n}\n");
+        let mut app = App::new(r.git.clone());
+        app.set_tab(Tab::Settings);
+        println!("===== SETTINGS\n{}", render(&mut app, 130, 28));
+        app.set_tab(Tab::Changes);
+        app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        println!("===== SIDE BY SIDE\n{}", render(&mut app, 130, 18));
     }
 }

@@ -388,6 +388,10 @@ fn stash_popup(app: &mut App) {
 }
 
 fn hunk_action(app: &mut App, discard: bool) {
+    if app.settings.ignore_whitespace {
+        app.flash_err("Turn off 'Ignore whitespace' in Settings to stage or discard single hunks");
+        return;
+    }
     let Some(item) = selected(app) else { return };
     let Some(patch) = app.changes.diff.selected_patch() else {
         app.flash_info("No hunk selected");
@@ -533,6 +537,7 @@ fn item_line(it: &Item, w: usize) -> Line<'static> {
 }
 
 fn draw_diff(app: &mut App, f: &mut Frame, area: Rect) {
+    let opts = app.view_opts();
     let st = &mut app.changes;
     let focused = st.focus == Focus::Diff;
     let ttl = match st.items.get(st.selected) {
@@ -560,7 +565,7 @@ fn draw_diff(app: &mut App, f: &mut Frame, area: Rect) {
         }
         None => title("Diff", focused),
     };
-    diffview::render(f, area, &mut st.diff, ttl, focused);
+    diffview::render(f, area, &mut st.diff, ttl, focused, opts);
 }
 
 #[cfg(test)]

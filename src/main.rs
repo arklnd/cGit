@@ -4,6 +4,7 @@ mod diffview;
 mod editor;
 mod git;
 mod popup;
+mod settings;
 mod switcher;
 mod theme;
 mod ui;
@@ -21,6 +22,7 @@ use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
 use app::{App, External};
 use git::Git;
+use settings::Settings;
 
 const USAGE: &str = "cGit - a terminal Git client
 
@@ -44,7 +46,12 @@ fn main() -> Result<()> {
     }
     let path = arg.map(PathBuf::from).unwrap_or(std::env::current_dir()?);
     let git = Git::discover(&path)?;
-    let mut app = App::new(git);
+    let settings_path = Settings::default_path();
+    let settings = settings_path
+        .as_deref()
+        .map(Settings::load)
+        .unwrap_or_default();
+    let mut app = App::new_with(git, settings, settings_path);
     ratatui::run(|terminal| run(terminal, &mut app))?;
     Ok(())
 }

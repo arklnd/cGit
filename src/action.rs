@@ -44,6 +44,8 @@ pub enum Action {
     OpenRepo(String),
     BranchFilter(String),
     HistorySearch(String),
+    /// Anything that does not fit the other variants, e.g. opening a follow-up popup.
+    Custom(Box<dyn FnOnce(&mut crate::app::App)>),
     ApplyPatch {
         label: String,
         patch: String,

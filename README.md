@@ -1,0 +1,94 @@
+# cGit
+
+A terminal Git client in the spirit of GitHub Desktop and Sourcetree, built with
+[Ratatui](https://ratatui.rs). Point it at any repository and get a tree-style history,
+a fuzzy branch switcher, a diff viewer with hunk staging, stash management and an
+interactive conflict resolver, all from the keyboard.
+
+```sh
+cargo run --release -- /path/to/any/repo    # or just: cargo run --release   (current directory)
+cargo install --path .                      # installs the `cGit` binary
+```
+
+Requires `git` on your `PATH`. Press `?` inside the app for the key reference.
+
+## Features
+
+| Tab | What it does |
+|---|---|
+| **1 Changes** | Staged / unstaged / conflicted files with a live diff. Stage files **or single hunks**, discard, stash, commit (with amend), open a file in `$VISUAL`/`$EDITOR`. Refreshes by itself when files change on disk. |
+| **2 History** | Commit graph drawn as a tree (`●` commits, `◆` merges, `◉` HEAD) with branch/tag/remote badges. Commit details, per-file diffs with `+/−` counts, zoom mode, search, all-branches vs current-branch scope, lazy loading of older commits. Checkout, branch here, tag, cherry-pick, revert, reset (soft/mixed/hard), copy hash. |
+| **3 Branches** | Local, remote and tag lists with ahead/behind, what is unique to each side, switch, create, rename, delete (local, remote, tag), merge (ff / no-ff / squash), rebase. |
+| **4 Stashes** | List, preview the diff, new stash (includes untracked files), apply, pop, drop, branch from stash. |
+| **5 Conflicts** | Resolve each hunk with *current / incoming / both / neither*, undo, save and stage; take a whole side; keep/remove files for delete conflicts; continue, abort or skip the running merge, rebase, cherry-pick or revert. Conflicts found after any operation take you here automatically. |
+| **Branch switcher** (`b`) | Fuzzy-searchable popup with match highlighting, All/Local/Remote/Tags filters, ahead/behind and last-commit preview. Remote branches become tracking branches, and typing an unknown name offers *Create branch*. |
+
+Also: fetch / pull / push in the background with a spinner (`f` `p` `P`, push sets the upstream
+for new branches), open another repository (`O`), and helpful recoveries instead of raw git errors:
+
+* switching with local changes in the way → offer to stash and switch
+* deleting an unmerged branch → offer force delete
+* pull on diverged branches → choose merge / rebase / fast-forward only
+* push rejected after a rewrite → offer `--force-with-lease`
+* a failing commit hook keeps your message for the next attempt
+
+## Keys at a glance
+
+Global: `1`-`5` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` pull · `P` push ·
+`r` refresh · `O` open repo · `?` help · `q` quit
+
+| Changes | | History | |
+|---|---|---|---|
+| `j` `k` | select file | `j` `k` `g` `G` | move |
+| `Space` | stage / unstage | `Tab` | graph → files → diff |
+| `a` / `u` | stage all / unstage all | `Enter` | zoom detail panel |
+| `Enter` | focus diff (`n` `N` hunk, `Space` stage hunk, `d` discard hunk) | `/` `n` `N` | search / next / previous |
+| `c` / `A` | commit / amend (`Ctrl+S` to commit) | `a` | all branches ⇄ current |
+| `d` / `D` | discard file / everything | `c` `B` `t` | checkout / new branch / tag |
+| `s` | stash | `C` `v` `R` | cherry-pick / revert / reset |
+| `e` | open in editor | `y` | copy hash (OSC 52) |
+
+| Branches | | Stashes | | Conflicts | |
+|---|---|---|---|---|---|
+| `Enter` | switch | `n` | new | `Enter` | open document |
+| `n` | new from selection | `a` | apply | `o` `t` `b` `x` | current / incoming / both / neither |
+| `d` | delete | `Enter` | pop | `u` | undo hunk |
+| `m` / `R` | merge / rebase | `d` | drop | `s` | save and stage |
+| `e` | rename | `B` | branch from stash | `O` `T` | take whole side |
+| `/` | filter | | | `C` `A` `S` | continue / abort / skip |
+
+## Design notes
+
+* **Backend is the `git` CLI**, not libgit2. Everything behaves exactly like your terminal git
+  (hooks, config, credential helpers) and there is no C library to build. Output is parsed from
+  stable formats (`status --porcelain=v2 -z`, `for-each-ref`, `log --graph`).
+* **Remote operations never prompt.** They run on a background thread with
+  `GIT_TERMINAL_PROMPT=0` and, unless you configured your own, `ssh -o BatchMode=yes`, so a
+  credential prompt can't corrupt the screen. Use an ssh-agent or a credential helper.
+* Git is run with `LC_MESSAGES=C` so error recognition doesn't depend on your locale.
+* Editors, hooks and merge messages never block the UI: `GIT_EDITOR=true` for internal calls,
+  your real `$EDITOR` only when you press `e`.
+
+## Layout
+
+```
+src/git/       git wrapper + parsers (status, log graph, branches, diff, conflict markers)
+src/views/     one module per tab: state, key handling, drawing
+src/popup.rs   input / confirm / menu / message / help / commit popups
+src/switcher.rs  the branch switcher widget
+src/diffview.rs  reusable scrollable diff widget with hunk selection
+src/app.rs     application state, refresh logic, command execution, error recovery
+```
+
+## Development
+
+```sh
+cargo test        # unit tests plus end-to-end flows against throw-away repositories
+                  # (real merges, stashes, bare remotes, hooks); no network needed
+cargo test dump_screens -- --ignored --nocapture   # prints rendered screens
+```
+
+## Not (yet) included
+
+Interactive rebase editing, line-level staging, blame/file history, submodule and worktree
+management, mouse support.

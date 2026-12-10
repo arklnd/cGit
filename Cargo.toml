@@ -2,6 +2,12 @@
 name = "cGit"
 version = "0.1.0"
 edition = "2024"
+description = "A terminal Git client in the spirit of GitHub Desktop and Sourcetree, built with Ratatui"
 
 [dependencies]
+anyhow = "1.0.105"
 ratatui = "0.30.2"
+unicode-width = "0.2.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"

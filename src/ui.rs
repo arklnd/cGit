@@ -2,16 +2,27 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
-use crate::app::{App, FlashKind, Tab};
+use std::time::Duration;
+
+use crate::app::{App, BUSY_BOX_AFTER, FlashKind, Tab};
 use crate::git::{BranchKind, RepoState};
-use crate::hits::Hit;
+use crate::hits::{Hit, Pane};
 use crate::theme;
 use crate::util::{truncate, width};
 use crate::views;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// A frame of the spinner, driven by the clock so it turns smoothly whatever the redraw rate.
+fn spinner(elapsed: Duration) -> &'static str {
+    SPINNER[(elapsed.as_millis() / 80) as usize % SPINNER.len()]
+}
+
+fn seconds(elapsed: Duration) -> String {
+    format!("{:.1}s", elapsed.as_secs_f32())
+}
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
@@ -41,6 +52,80 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         app.hits.add(area, Hit::Backdrop);
         p.render(f, area, &mut app.hits);
     }
+    draw_busy_box(f, app, area);
+}
+
+/// A box in the middle of the screen while a local operation runs for a noticeable time, so it
+/// is clear that cGit has not frozen and why input is paused.
+fn draw_busy_box(f: &mut Frame, app: &mut App, area: Rect) {
+    let Some(task) = app.task.as_ref().filter(|t| t.blocking) else {
+        return;
+    };
+    let elapsed = task.started.elapsed();
+    if elapsed < BUSY_BOX_AFTER {
+        return;
+    }
+    let w = area.width.min(64);
+    let inner_w = w.saturating_sub(6).max(10) as usize;
+    let hint_lines = if task.hint.is_empty() {
+        0
+    } else {
+        width(task.hint).div_ceil(inner_w).max(1)
+    };
+    let h = (7 + hint_lines as u16).min(area.height);
+    let popup = area.centered(Constraint::Length(w), Constraint::Length(h));
+    app.hits.begin_modal();
+    app.hits.add(area, Hit::Area(Pane::Dialog));
+
+    f.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .title(Line::styled(
+            " Working ",
+            Style::new().fg(theme::WARN).add_modifier(Modifier::BOLD),
+        ))
+        .border_style(Style::new().fg(theme::WARN));
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+
+    let lines = vec![
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(
+                format!("  {}  ", spinner(elapsed)),
+                Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(task.label.clone(), theme::bold()),
+        ]),
+        Line::styled(format!("      {}", seconds(elapsed)), theme::muted()),
+    ];
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), 3),
+    );
+    if !task.hint.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::styled(task.hint, theme::muted())).wrap(Wrap { trim: false }),
+            Rect::new(
+                inner.x + 4,
+                inner.y + 4,
+                inner.width.saturating_sub(6),
+                inner.height.saturating_sub(5),
+            ),
+        );
+    }
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            "input is paused until git is done · Ctrl+C quits",
+            theme::muted(),
+        ))
+        .alignment(Alignment::Center),
+        Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(1),
+            inner.width,
+            1,
+        ),
+    );
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
@@ -101,12 +186,8 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 
     if let Some(task) = &app.task {
-        let spin = SPINNER[(app.frame as usize) % SPINNER.len()];
-        let text = format!(
-            "{spin} {} ({}s) ",
-            task.cmd.label,
-            task.started.elapsed().as_secs()
-        );
+        let elapsed = task.started.elapsed();
+        let text = format!("{} {} {} ", spinner(elapsed), task.label, seconds(elapsed));
         f.render_widget(
             Paragraph::new(Span::styled(text, Style::new().fg(theme::WARN)))
                 .alignment(Alignment::Right),
@@ -261,6 +342,29 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+    if let Some(task) = &app.task {
+        let elapsed = task.started.elapsed();
+        let note = if task.blocking {
+            "input is paused until it finishes"
+        } else {
+            "you can keep browsing"
+        };
+        let text = truncate(
+            &format!("{}  {}  ·  {note}", task.label, seconds(elapsed)),
+            area.width.saturating_sub(4) as usize,
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!(" {} ", spinner(elapsed)),
+                    Style::new().fg(theme::WARN).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(text, Style::new().fg(theme::WARN)),
+            ])),
+            area,
+        );
+        return;
+    }
     if let Some(flash) = &app.flash {
         let (icon, color) = match flash.kind {
             FlashKind::Ok => ("✔", theme::OK),
@@ -570,6 +674,44 @@ mod scroll_screens {
         println!(
             "===== SWITCHER (26 branches)\n{}",
             render(&mut app, 110, 18)
+        );
+    }
+}
+
+#[cfg(test)]
+mod busy_screens {
+    use super::tests::render;
+    use super::*;
+    use crate::action::{Action, GitCmd};
+    use crate::git::testutil::TestRepo;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "prints screens for eyeballing: cargo test busy_screens -- --ignored --nocapture"]
+    fn dump_busy_screens() {
+        let r = TestRepo::new();
+        r.commit_file("src/main.rs", "fn main() {}\n", "init");
+        r.sh(&["branch", "feature/login"]);
+        let hook = r.dir.path().join(".git/hooks/post-checkout");
+        std::fs::write(&hook, "#!/bin/sh\nsleep 2\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.exec(Action::Git(
+            GitCmd::new("Switched to 'feature/login'", &["switch"]).arg("feature/login"),
+        ));
+        println!(
+            "===== first moments (header + status bar only)\n{}",
+            render(&mut app, 100, 14)
+        );
+        app.task.as_mut().unwrap().started =
+            Instant::now() - std::time::Duration::from_millis(1700);
+        println!(
+            "===== after a moment (busy box)\n{}",
+            render(&mut app, 100, 14)
         );
     }
 }

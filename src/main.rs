@@ -10,6 +10,7 @@ mod listview;
 mod mouse;
 mod popup;
 mod settings;
+mod snapshot;
 mod switcher;
 mod theme;
 mod ui;
@@ -90,8 +91,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         terminal.draw(|frame| ui::draw(frame, app))?;
 
         // wake up quickly while something is loading in the background
-        let wait = if app.busy() { 15 } else { 100 };
-        if event::poll(Duration::from_millis(wait))? {
+        if event::poll(app.poll_wait())? {
             // handle everything that is queued before drawing again, so a fast wheel or a
             // held key costs one redraw rather than one per event
             loop {

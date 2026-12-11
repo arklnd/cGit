@@ -17,6 +17,7 @@ use crate::popup::{
     CommitPopup, ConfirmPopup, HelpPopup, InputPopup, MenuPopup, MessagePopup, Outcome, Popup,
 };
 use crate::settings::{Settings, Unchanged};
+use crate::snapshot::Snapshot;
 use crate::switcher::Switcher;
 use crate::views;
 
@@ -69,11 +70,38 @@ pub struct Flash {
     pub at: Instant,
 }
 
-pub struct Task {
-    pub cmd: GitCmd,
-    pub rx: Receiver<Result<String>>,
-    pub started: Instant,
+/// What a finished task has to tell the app.
+pub enum TaskDone {
+    /// A git command (or the first one of a sequence that failed / the last that succeeded).
+    Cmd { cmd: GitCmd, result: Result<String> },
+    Commit {
+        message: String,
+        result: Result<String>,
+    },
 }
+
+pub enum TaskMsg {
+    /// The step that is running now ("Switching to 'x'…", "Refreshing…").
+    Step(String),
+    Done(TaskDone, Box<Snapshot>),
+}
+
+/// A git operation running on a worker thread.
+pub struct Task {
+    /// What is happening right now, shown in the header, the status bar and the busy box.
+    pub label: String,
+    /// Why it may take a while.
+    pub hint: &'static str,
+    pub rx: Receiver<TaskMsg>,
+    pub started: Instant,
+    /// Local operations change the work tree, so input is paused until they finish. Remote
+    /// operations (fetch, pull, push) leave you free to keep browsing.
+    pub blocking: bool,
+}
+
+/// The busy box only appears for operations that take longer than this, so quick commands do
+/// not flash it.
+pub const BUSY_BOX_AFTER: Duration = Duration::from_millis(250);
 
 pub enum External {
     Editor(PathBuf),
@@ -207,13 +235,37 @@ impl App {
     // --------------------------------------------------------- refreshing
 
     pub fn refresh_all(&mut self) {
+        let limit = self.history.limit.max(views::history::PAGE);
+        let snapshot = Snapshot::fetch(&self.git, &self.history.scope, limit);
+        self.apply_snapshot(snapshot);
+    }
+
+    /// Put freshly fetched data on screen (no git involved, so this is quick).
+    pub fn apply_snapshot(&mut self, snap: Snapshot) {
         views::settings::invalidate(self);
         // a file can change on disk without its status changing: force the diff to be re-read
         self.status_gen += 1;
-        self.refresh_status();
-        self.refresh_refs();
-        self.refresh_stashes();
-        self.refresh_history();
+        match snap.status_raw {
+            Ok(raw) => {
+                self.apply_status(raw, snap.repo_state);
+            }
+            Err(e) => self.flash_err(e),
+        }
+        self.remotes = snap.remotes;
+        match snap.branches {
+            Ok(b) => self.branches = b,
+            Err(e) => self.flash_err(e),
+        }
+        views::branches::rebuild(self);
+        match snap.stashes {
+            Ok(s) => self.stashes = s,
+            Err(e) => self.flash_err(e),
+        }
+        views::stashes::on_stashes_changed(self);
+        match snap.log {
+            Ok(rows) => views::history::apply_log(self, snap.scope, snap.limit, rows),
+            Err(e) => self.flash_err(e),
+        }
     }
 
     /// Returns true when something changed.
@@ -226,6 +278,10 @@ impl App {
             }
         };
         let state = self.git.repo_state();
+        self.apply_status(raw, state)
+    }
+
+    fn apply_status(&mut self, raw: String, state: RepoState) -> bool {
         if raw == self.status_raw && state == self.repo_state && !self.status_raw.is_empty() {
             return false;
         }
@@ -354,20 +410,7 @@ impl App {
         }
 
         self.drain_jobs();
-        let result = self.task.as_ref().map(|t| t.rx.try_recv());
-        match result {
-            Some(Ok(res)) => {
-                if let Some(task) = self.task.take() {
-                    self.finish_cmd(task.cmd, res);
-                    self.sync();
-                }
-            }
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.task = None;
-                self.flash_err("background git task died unexpectedly");
-            }
-            _ => {}
-        }
+        self.poll_task();
 
         if self.task.is_none() && self.popup.is_none() && self.last_poll.elapsed() >= POLL_EVERY {
             self.last_poll = Instant::now();
@@ -396,6 +439,14 @@ impl App {
         }
     }
 
+    /// Draw one frame into an off-screen buffer so the hit regions exist (tests only).
+    #[cfg(test)]
+    pub fn draw_for_test(&mut self) {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| crate::ui::draw(f, self)).unwrap();
+    }
+
     /// Apply the results of background jobs that have finished.
     fn drain_jobs(&mut self) {
         let mut any = false;
@@ -419,9 +470,27 @@ impl App {
         }
     }
 
-    /// True while background work is pending, so the main loop polls more often.
+    /// True while background work is pending.
+    #[cfg(test)]
     pub fn busy(&self) -> bool {
-        views::history::busy(&self.history)
+        self.task.is_some() || views::history::busy(&self.history)
+    }
+
+    /// How long the main loop may sleep: short while something is loading so the spinner and
+    /// results show up promptly.
+    pub fn poll_wait(&self) -> Duration {
+        if views::history::busy(&self.history) {
+            Duration::from_millis(15)
+        } else if self.task.is_some() {
+            Duration::from_millis(40)
+        } else {
+            Duration::from_millis(100)
+        }
+    }
+
+    /// A local git operation is running: the work tree is changing, so input waits.
+    pub fn input_blocked(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| t.blocking)
     }
 
     // --------------------------------------------------------------- keys
@@ -429,6 +498,13 @@ impl App {
     pub fn on_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
+            return;
+        }
+        if let Some(task) = self.task.as_ref().filter(|t| t.blocking) {
+            let what = task.label.trim_end_matches('…').to_string();
+            self.flash_info(format!(
+                "Please wait, input is paused until git finishes: {what}"
+            ));
             return;
         }
         if self.popup.is_some() {
@@ -658,50 +734,146 @@ impl App {
     }
 
     fn run_cmd(&mut self, cmd: GitCmd) {
-        if cmd.network {
-            if self.task.is_some() {
-                self.flash_info("Another remote operation is still running");
-                return;
-            }
-            let (tx, rx) = mpsc::channel();
-            let git = self.git.clone();
-            let args = cmd.args.clone();
-            thread::spawn(move || {
-                let _ = tx.send(git.run_msg(&args, true));
-            });
-            self.task = Some(Task {
-                cmd,
-                rx,
-                started: Instant::now(),
-            });
-        } else {
-            let res = self.git.run_msg(&cmd.args, false);
-            self.finish_cmd(cmd, res);
-        }
+        let label = cmd.progress();
+        let hint = cmd.busy_hint();
+        let blocking = !cmd.network;
+        let force_thread = cmd.network;
+        self.start_task(label, hint, blocking, force_thread, move |git, _report| {
+            let result = git.run_msg(&cmd.args, cmd.network);
+            TaskDone::Cmd { cmd, result }
+        });
     }
 
     fn run_seq(&mut self, cmds: Vec<GitCmd>) {
-        let mut last = None;
-        for cmd in cmds {
-            match self.git.run_msg(&cmd.args, false) {
-                Ok(out) => last = Some((cmd, out)),
-                Err(e) => {
-                    self.finish_cmd(cmd, Err(e));
+        let Some(first) = cmds.first() else { return };
+        let label = first.progress();
+        let hint = cmds.last().map(|c| c.busy_hint()).unwrap_or("");
+        self.start_task(label, hint, true, false, move |git, report| {
+            let mut last = None;
+            for cmd in cmds {
+                report(cmd.progress());
+                match git.run_msg(&cmd.args, false) {
+                    Ok(out) => last = Some((cmd, out)),
+                    Err(e) => {
+                        return TaskDone::Cmd {
+                            cmd,
+                            result: Err(e),
+                        };
+                    }
+                }
+            }
+            let (cmd, out) = last.expect("a sequence has at least one command");
+            TaskDone::Cmd {
+                cmd,
+                result: Ok(out),
+            }
+        });
+    }
+
+    fn do_commit(&mut self, message: String, amend: bool) {
+        let hint = "Running hooks and writing the commit.";
+        self.start_task(
+            "Committing…".into(),
+            hint,
+            true,
+            false,
+            move |git, _report| {
+                let result = git.commit(&message, amend);
+                TaskDone::Commit { message, result }
+            },
+        );
+    }
+
+    /// Run `work` and then refresh everything. In the real app that happens on a worker thread
+    /// (with progress and a busy box); unit tests run it inline so they stay deterministic.
+    /// Remote operations always get a thread.
+    fn start_task(
+        &mut self,
+        label: String,
+        hint: &'static str,
+        blocking: bool,
+        force_thread: bool,
+        work: impl FnOnce(&Git, &dyn Fn(String)) -> TaskDone + Send + 'static,
+    ) {
+        if let Some(running) = &self.task {
+            let what = running.label.trim_end_matches('…').to_string();
+            self.flash_info(format!("Still busy: {what}"));
+            return;
+        }
+        let git = self.git.clone();
+        let scope = self.history.scope.clone();
+        let limit = self.history.limit.max(views::history::PAGE);
+
+        if !(self.jobs.enabled || force_thread) {
+            let done = work(&git, &|_| {});
+            let snapshot = Snapshot::fetch(&git, &scope, limit);
+            self.apply_snapshot(snapshot);
+            self.finish_task(done);
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let step = tx.clone();
+            let report = move |text: String| {
+                let _ = step.send(TaskMsg::Step(text));
+            };
+            let done = work(&git, &report);
+            report("Refreshing…".to_string());
+            let snapshot = Snapshot::fetch(&git, &scope, limit);
+            let _ = tx.send(TaskMsg::Done(done, Box::new(snapshot)));
+        });
+        self.task = Some(Task {
+            label,
+            hint,
+            rx,
+            started: Instant::now(),
+            blocking,
+        });
+    }
+
+    /// Collect progress and results from the running task.
+    fn poll_task(&mut self) {
+        loop {
+            let msg = match self.task.as_ref() {
+                Some(task) => task.rx.try_recv(),
+                None => return,
+            };
+            match msg {
+                Ok(TaskMsg::Step(text)) => {
+                    if let Some(task) = self.task.as_mut() {
+                        task.label = text;
+                    }
+                }
+                Ok(TaskMsg::Done(done, snapshot)) => {
+                    self.task = None;
+                    self.apply_snapshot(*snapshot);
+                    self.finish_task(done);
+                    self.sync();
+                    return;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.task = None;
+                    self.flash_err("background git task died unexpectedly");
                     return;
                 }
             }
         }
-        if let Some((cmd, out)) = last {
-            self.finish_cmd(cmd, Ok(out));
+    }
+
+    fn finish_task(&mut self, done: TaskDone) {
+        match done {
+            TaskDone::Cmd { cmd, result } => self.finish_cmd(cmd, result),
+            TaskDone::Commit { message, result } => self.finish_commit(message, result),
         }
     }
 
-    fn do_commit(&mut self, message: String, amend: bool) {
-        match self.git.commit(&message, amend) {
+    fn finish_commit(&mut self, message: String, result: Result<String>) {
+        match result {
             Ok(out) => {
                 self.commit_draft = None;
                 let first = out.lines().next().unwrap_or("Committed").to_string();
-                self.refresh_all();
                 self.flash_ok(first);
             }
             Err(e) => {
@@ -726,7 +898,6 @@ impl App {
     }
 
     fn finish_cmd(&mut self, cmd: GitCmd, res: Result<String>) {
-        self.refresh_all();
         match res {
             Ok(out) => {
                 let msg = if cmd.verb() == "pull" && out.contains("Already up to date") {
@@ -1214,5 +1385,329 @@ mod tests {
         app.last_poll = Instant::now() - Duration::from_secs(5);
         app.tick();
         assert!(app.changes.diff.diff.lines.iter().any(|l| l.raw == "+3"));
+    }
+
+    // ---- long running operations: progress, busy box, paused input ------------------------
+
+    /// A repository where switching branches takes about `ms` milliseconds (via a hook).
+    fn slow_switch_repo(ms: u64) -> TestRepo {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "init");
+        r.sh(&["branch", "other"]);
+        let hook = r.dir.path().join(".git/hooks/post-checkout");
+        let secs = ms as f32 / 1000.0;
+        std::fs::write(&hook, format!("#!/bin/sh\nsleep {secs}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        r
+    }
+
+    fn screen(app: &mut App, w: u16, h: u16) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn switch_to(name: &str) -> Action {
+        Action::Git(GitCmd::new(format!("Switched to '{name}'"), &["switch"]).arg(name))
+    }
+
+    #[test]
+    fn a_branch_switch_runs_in_the_background_and_says_what_it_is_doing() {
+        let r = slow_switch_repo(700);
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+
+        let started = Instant::now();
+        app.exec(switch_to("other"));
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "exec returns immediately"
+        );
+        let task = app.task.as_ref().expect("the switch is running");
+        assert_eq!(task.label, "Switching to 'other'…");
+        assert!(task.blocking);
+        assert_eq!(
+            app.status.branch.head.as_deref(),
+            Some("main"),
+            "not finished yet"
+        );
+
+        // header and status bar show it straight away
+        let s = screen(&mut app, 120, 24);
+        let header = s.lines().next().unwrap();
+        assert!(header.contains("Switching to 'other'…"), "{header}");
+        let bar = s.lines().last().unwrap();
+        assert!(
+            bar.contains("Switching to 'other'…") && bar.contains("input is paused"),
+            "{bar}"
+        );
+        assert!(
+            !s.contains("until git is done"),
+            "a quick wait does not flash the busy box"
+        );
+
+        // after a moment the busy box explains what is going on
+        app.task.as_mut().unwrap().started = Instant::now() - Duration::from_millis(900);
+        let s = screen(&mut app, 120, 24);
+        assert!(s.contains("until git is done"), "{s}");
+        assert!(s.contains("Switching to 'other'…"));
+        assert!(
+            s.contains("0.9s") || s.contains("1.0s") || s.contains("1.1s"),
+            "elapsed time is shown:\n{s}"
+        );
+        assert!(s.contains("Your files are being updated"));
+        wait(&mut app);
+        assert!(app.task.is_none());
+        assert_eq!(app.status.branch.head.as_deref(), Some("other"));
+        assert_eq!(app.flash.as_ref().unwrap().text, "Switched to 'other'");
+        let s = screen(&mut app, 120, 24);
+        assert!(
+            !s.contains("until git is done") && !s.contains("input is paused"),
+            "everything is cleared:\n{s}"
+        );
+        assert!(
+            s.lines().next().unwrap().contains("⎇ other"),
+            "the header shows the new branch"
+        );
+    }
+
+    #[test]
+    fn input_is_paused_while_a_local_operation_runs() {
+        let r = slow_switch_repo(500);
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.exec(switch_to("other"));
+        assert!(app.input_blocked());
+
+        app.on_key(press('2'));
+        assert_eq!(app.tab, Tab::Changes, "the key was ignored");
+        assert!(app.flash.as_ref().unwrap().text.starts_with("Please wait"));
+        app.on_key(press('q'));
+        assert!(
+            !app.should_quit,
+            "q does not abandon a half-finished checkout"
+        );
+        app.draw_for_test();
+        app.on_mouse(ratatui::crossterm::event::MouseEvent {
+            kind: ratatui::crossterm::event::MouseEventKind::Down(
+                ratatui::crossterm::event::MouseButton::Left,
+            ),
+            column: 15,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.tab, Tab::Changes, "clicks are ignored too");
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.should_quit, "Ctrl+C always works");
+        app.should_quit = false;
+
+        wait(&mut app);
+        assert!(!app.input_blocked());
+        app.on_key(press('2'));
+        assert_eq!(app.tab, Tab::History, "input works again");
+    }
+
+    #[test]
+    fn fetching_does_not_pause_input() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "init");
+        let _bare = add_bare_origin(&r);
+        r.sh(&["push", "-q", "-u", "origin", "main"]);
+        let mut app = App::new(r.git.clone());
+        app.on_key(press('f'));
+        let task = app.task.as_ref().expect("fetch started");
+        assert_eq!(task.label, "Fetching all remotes…");
+        assert!(!task.blocking);
+        assert!(!app.input_blocked());
+        let s = screen(&mut app, 120, 24);
+        assert!(
+            s.lines().last().unwrap().contains("you can keep browsing"),
+            "{s}"
+        );
+        app.on_key(press('3'));
+        assert_eq!(app.tab, Tab::Branches, "browsing works while fetching");
+        wait(&mut app);
+    }
+
+    #[test]
+    fn a_second_operation_is_refused_while_one_is_running() {
+        let r = slow_switch_repo(500);
+        r.sh(&["branch", "third"]);
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.exec(switch_to("other"));
+        app.exec(switch_to("third"));
+        assert_eq!(
+            app.flash.as_ref().unwrap().text,
+            "Still busy: Switching to 'other'"
+        );
+        wait(&mut app);
+        assert_eq!(
+            app.status.branch.head.as_deref(),
+            Some("other"),
+            "only the first one ran"
+        );
+    }
+
+    #[test]
+    fn a_sequence_reports_each_step() {
+        let r = slow_switch_repo(600);
+        r.sh(&["switch", "-q", "other"]);
+        r.commit_file("a.txt", "other\n", "other change");
+        r.sh(&["switch", "-q", "main"]);
+        r.write("a.txt", "local edit\n");
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        let stash = GitCmd::new("Stashed changes", &["stash", "push", "--include-untracked"]);
+        app.exec(Action::Seq(vec![
+            stash,
+            GitCmd::new("Switched to 'other'", &["switch", "other"]),
+        ]));
+
+        let mut seen: Vec<String> = Vec::new();
+        let start = Instant::now();
+        while app.task.is_some() {
+            app.tick();
+            if let Some(t) = &app.task
+                && seen.last() != Some(&t.label)
+            {
+                seen.push(t.label.clone());
+            }
+            assert!(start.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            seen.iter().any(|l| l == "Stashing your changes…"),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter().any(|l| l == "Switching to 'other'…"),
+            "{seen:?}"
+        );
+        let stash_at = seen.iter().position(|l| l.starts_with("Stashing")).unwrap();
+        let switch_at = seen
+            .iter()
+            .position(|l| l.starts_with("Switching"))
+            .unwrap();
+        assert!(
+            stash_at < switch_at,
+            "steps are reported in order: {seen:?}"
+        );
+        assert_eq!(app.status.branch.head.as_deref(), Some("other"));
+        assert_eq!(app.stashes.len(), 1);
+    }
+
+    #[test]
+    fn a_commit_is_a_task_too_and_keeps_the_message_when_a_hook_rejects_it() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "init");
+        let hook = r.dir.path().join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nsleep 0.3\necho 'nope' >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        r.write("a.txt", "2\n");
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.on_key(press('a'));
+        app.exec(Action::Commit {
+            message: "careful message".into(),
+            amend: false,
+        });
+        let task = app
+            .task
+            .as_ref()
+            .expect("committing runs in the background");
+        assert_eq!(task.label, "Committing…");
+        assert!(task.hint.contains("hooks"));
+        wait(&mut app);
+        assert!(matches!(&app.popup, Some(Popup::Message(m)) if m.text.contains("nope")));
+        assert_eq!(app.commit_draft.as_deref(), Some("careful message"));
+
+        std::fs::remove_file(&hook).unwrap();
+        app.popup = None;
+        app.exec(Action::Commit {
+            message: "careful message".into(),
+            amend: false,
+        });
+        wait(&mut app);
+        assert!(app.status.is_clean());
+        assert_eq!(app.commit_draft, None);
+        assert_eq!(
+            r.git.run(["log", "-1", "--format=%s"]).unwrap().trim(),
+            "careful message"
+        );
+    }
+
+    #[test]
+    fn conflicts_found_by_a_background_merge_open_the_conflicts_tab() {
+        let r = TestRepo::new();
+        r.commit_file("f.txt", "a\nb\n", "base");
+        r.sh(&["switch", "-q", "-c", "feat"]);
+        r.commit_file("f.txt", "a\nB1\n", "feat");
+        r.sh(&["switch", "-q", "main"]);
+        r.commit_file("f.txt", "a\nB2\n", "main");
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.exec(Action::Git(GitCmd::new(
+            "Merged",
+            &["merge", "--no-edit", "feat"],
+        )));
+        assert_eq!(app.task.as_ref().unwrap().label, "Merging 'feat'…");
+        wait(&mut app);
+        assert_eq!(app.tab, Tab::Conflicts);
+        assert_eq!(app.status.conflict_count(), 1);
+        assert_eq!(app.repo_state, RepoState::Merging);
+    }
+
+    #[test]
+    fn known_errors_still_offer_a_way_forward_when_the_command_ran_in_the_background() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "base\n", "init");
+        r.sh(&["switch", "-q", "-c", "other"]);
+        r.commit_file("a.txt", "other\n", "other change");
+        r.sh(&["switch", "-q", "main"]);
+        r.write("a.txt", "local edit\n");
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.exec(switch_to("other"));
+        wait(&mut app);
+        assert!(
+            matches!(app.popup, Some(Popup::Confirm(_))),
+            "stash-and-switch offered"
+        );
+        app.on_key(press('y'));
+        wait(&mut app);
+        assert_eq!(app.status.branch.head.as_deref(), Some("other"));
+        assert_eq!(app.stashes.len(), 1);
+    }
+
+    #[test]
+    fn the_main_loop_wakes_up_faster_while_something_runs() {
+        let r = slow_switch_repo(300);
+        let mut app = App::new(r.git.clone());
+        assert_eq!(app.poll_wait(), Duration::from_millis(100));
+        app.jobs.enabled = true;
+        app.exec(switch_to("other"));
+        assert_eq!(app.poll_wait(), Duration::from_millis(40));
+        wait(&mut app);
+        assert_eq!(app.poll_wait(), Duration::from_millis(100));
     }
 }

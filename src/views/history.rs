@@ -80,7 +80,7 @@ pub struct State {
     pub diffs: Lru<(String, usize), String, 24>,
 }
 
-const PAGE: usize = 300;
+pub const PAGE: usize = 300;
 /// How long the selection must rest before details are fetched in the background.
 const DEBOUNCE: Duration = Duration::from_millis(70);
 /// Diffs bigger than this are not cached.
@@ -344,6 +344,15 @@ pub fn on_diff(
         st.diff_pending = false;
         show_diff(st, text);
     }
+}
+
+/// Apply a log fetched together with a refresh, unless the scope was changed in the meantime.
+pub fn apply_log(app: &mut App, scope: LogScope, limit: usize, rows: Vec<LogRow>) {
+    if scope != app.history.scope {
+        return;
+    }
+    app.history.limit = app.history.limit.max(limit);
+    apply_rows(app, rows, limit);
 }
 
 pub fn on_log(app: &mut App, scope: LogScope, limit: usize, rows: Result<Vec<LogRow>, String>) {

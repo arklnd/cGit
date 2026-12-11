@@ -88,6 +88,14 @@ identity settings and keeps your commit message for when you are back.
 
 ## Design notes
 
+* **Long operations show what they are doing.** Switching branches, merging, rebasing,
+  stashing, committing and the rest run on a worker thread, together with the refresh that
+  follows. The header and status bar show a spinner, the current step (`Switching to
+  'feature/x'…`, then `Refreshing…`) and the elapsed time; after a quarter of a second a box in
+  the middle explains why it is slow. Local operations pause input (a checkout is changing your
+  files, so `q` will not abandon it; `Ctrl+C` always works). Fetch, pull and push do not: you can
+  keep browsing while they run. Quick commands never flash the box.
+
 * **Scrolling through history stays fast.** The log row already tells cGit the hash, author, date
   and subject, so that is shown at once. The message body, file list and diff are fetched on a
   background thread, but only after the selection has rested for 70 ms, so holding `j` starts no

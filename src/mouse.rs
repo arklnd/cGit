@@ -23,7 +23,7 @@ fn key(code: KeyCode) -> KeyEvent {
 
 impl App {
     pub fn on_mouse(&mut self, ev: MouseEvent) {
-        if !self.settings.mouse {
+        if !self.settings.mouse || self.input_blocked() {
             return;
         }
         let (x, y) = (ev.column, ev.row);

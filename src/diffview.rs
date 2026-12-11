@@ -1,13 +1,21 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
+use unicode_width::UnicodeWidthChar;
 
 use crate::git::diff::{Diff, LineKind};
 use crate::hits::{Hit, Hits, Pane};
 use crate::listview::draw_scrollbar;
 use crate::settings::{DiffLayout, Unchanged};
+use crate::syntax::{self, LineTokens};
 use crate::theme;
 use crate::util::{slice_width, width};
 
@@ -20,6 +28,41 @@ pub struct ViewOpts {
     pub layout: DiffLayout,
     pub unchanged: Unchanged,
     pub tab_width: usize,
+    /// The syntax theme to colour code with; `None` shows plain text.
+    pub syntax: Option<&'static str>,
+}
+
+type Tokens = Arc<Vec<Option<LineTokens>>>;
+type Key = (u64, &'static str);
+
+/// How many finished highlights a view keeps, so going back to a diff costs nothing.
+const CACHE: usize = 12;
+
+/// A highlight running on its own thread. Dropping it tells the thread to stop.
+struct Job {
+    /// Colours so far and whether this is the last message.
+    rx: Receiver<(Vec<Option<LineTokens>>, bool)>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Syntax colours for the current text. The text shows plain until they are ready.
+#[derive(Default)]
+struct Highlight {
+    /// What `tokens` (or the running job) belongs to: the text and the theme.
+    key: Option<Key>,
+    tokens: Option<Tokens>,
+    job: Option<Job>,
+    cache: Vec<(Key, Tokens)>,
+    /// Unit tests compute on the calling thread so they stay deterministic; the few tests of the
+    /// background path switch this on.
+    #[cfg(test)]
+    background: bool,
 }
 
 /// One display row of the side-by-side layout. Indices point into `Diff::lines`.
@@ -107,6 +150,9 @@ pub struct DiffView {
     rows: Vec<SbsRow>,
     /// Which layout the last render used; decides what `scroll` counts.
     shown_side_by_side: bool,
+    /// Identifies the current text (and how it is grouped) for the highlight cache.
+    content: u64,
+    hl: Highlight,
 }
 
 impl DiffView {
@@ -117,6 +163,10 @@ impl DiffView {
         }
         self.rows = build_rows(&self.diff);
         self.message = None;
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        self.group_context.hash(&mut hasher);
+        self.content = hasher.finish();
         if keep_position {
             self.hunk = self.hunk.min(self.diff.hunks.len().saturating_sub(1));
             self.scroll = self.scroll.min(self.max_scroll());
@@ -130,6 +180,9 @@ impl DiffView {
     pub fn set_message(&mut self, msg: impl Into<String>) {
         self.diff = Diff::default();
         self.rows.clear();
+        self.hl.key = None;
+        self.hl.tokens = None;
+        self.hl.job = None;
         self.message = Some(msg.into());
         self.scroll = 0;
         self.hscroll = 0;
@@ -273,6 +326,109 @@ impl DiffView {
     pub fn selected_patch(&self) -> Option<String> {
         self.diff.hunk_patch(self.hunk)
     }
+
+    /// Make sure the colours match the current text and theme: pick up a finished background
+    /// run, reuse a cached one, or start a new run.
+    fn update_highlight(&mut self, theme: Option<&'static str>) {
+        let hl = &mut self.hl;
+        let Some(theme) = theme.filter(|_| !self.diff.is_empty() && !self.diff.combined) else {
+            hl.key = None;
+            hl.tokens = None;
+            hl.job = None;
+            return;
+        };
+        let key = (self.content, theme);
+        if hl.key == Some(key) {
+            let Some(job) = &hl.job else { return };
+            let mut latest = None;
+            let mut finished = false;
+            loop {
+                match job.rx.try_recv() {
+                    Ok((tokens, last)) => {
+                        latest = Some(tokens);
+                        if last {
+                            finished = true;
+                            break;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+            match (latest, finished) {
+                (Some(tokens), true) => remember(hl, key, Arc::new(tokens)),
+                (Some(tokens), false) => hl.tokens = Some(Arc::new(tokens)),
+                (None, _) => {}
+            }
+            if finished {
+                hl.job = None;
+            }
+            return;
+        }
+
+        hl.job = None;
+        hl.key = Some(key);
+        hl.tokens = None;
+        if let Some(i) = hl.cache.iter().position(|(k, _)| *k == key) {
+            let entry = hl.cache.remove(i);
+            hl.tokens = Some(entry.1.clone());
+            hl.cache.push(entry);
+            return;
+        }
+        #[cfg(test)]
+        let inline = !hl.background;
+        #[cfg(not(test))]
+        let inline = false;
+        if inline {
+            let tokens =
+                syntax::highlight_diff(&self.diff, theme, &AtomicBool::new(false), usize::MAX);
+            remember(hl, key, Arc::new(tokens));
+            return;
+        }
+        let diff = self.diff.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let flag = cancel.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cgit-highlight".into())
+            .spawn(move || {
+                if diff.lines.len() > syntax::HEAD_LINES {
+                    let head = syntax::highlight_diff(&diff, theme, &flag, syntax::HEAD_LINES);
+                    if tx.send((head, false)).is_err() {
+                        return;
+                    }
+                }
+                let all = syntax::highlight_diff(&diff, theme, &flag, usize::MAX);
+                if !flag.load(Ordering::Relaxed) {
+                    let _ = tx.send((all, true));
+                }
+            });
+        if spawned.is_ok() {
+            hl.job = Some(Job { rx, cancel });
+        }
+    }
+
+    /// Colours are still being computed (the main loop wakes up quickly to pick them up).
+    pub fn highlighting(&self) -> bool {
+        self.hl.job.is_some()
+    }
+
+    /// Colours of diff line `idx`, once they are ready.
+    fn tokens_for(&self, idx: usize) -> Option<&LineTokens> {
+        self.hl.tokens.as_ref()?.get(idx)?.as_ref()
+    }
+}
+
+fn remember(hl: &mut Highlight, key: Key, tokens: Tokens) {
+    hl.tokens = Some(tokens.clone());
+    hl.cache.retain(|(k, _)| *k != key);
+    hl.cache.push((key, tokens));
+    if hl.cache.len() > CACHE {
+        hl.cache.remove(0);
+    }
 }
 
 /// Where a diff is drawn and what its clicks mean.
@@ -338,6 +494,7 @@ pub fn render(
     }
 
     view.scroll = view.scroll.min(view.max_scroll());
+    view.update_highlight(opts.syntax);
     let lines = if view.shown_side_by_side {
         side_by_side_lines(view, inner.width as usize, focused, opts.tab_width)
     } else {
@@ -407,6 +564,44 @@ fn clean(raw: &str, tab: usize) -> String {
     raw.trim_end_matches('\r').replace('\t', &" ".repeat(tab))
 }
 
+/// The part of a coloured line that is visible: `take` columns starting at column `skip`.
+/// Neighbouring pieces keep their own colours.
+fn slice_styled(pieces: &[(Style, String)], skip: usize, take: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let (mut col, mut used) = (0, 0);
+    'pieces: for (style, text) in pieces {
+        let mut part = String::new();
+        for c in text.chars() {
+            let w = c.width().unwrap_or(0);
+            if col < skip {
+                col += w;
+                continue;
+            }
+            if used + w > take {
+                if !part.is_empty() {
+                    out.push(Span::styled(part, *style));
+                }
+                break 'pieces;
+            }
+            part.push(c);
+            used += w;
+            col += w;
+        }
+        if !part.is_empty() {
+            out.push(Span::styled(part, *style));
+        }
+    }
+    out
+}
+
+/// The syntax colours of a line as pieces, with tabs expanded.
+fn token_pieces(tokens: &LineTokens, tab: usize) -> Vec<(Style, String)> {
+    tokens
+        .iter()
+        .map(|t| (t.style, clean(&t.text, tab)))
+        .collect()
+}
+
 fn kind_style(kind: LineKind, raw: &str, selected: bool) -> (Style, Option<Color>) {
     let (fg, bg, bold) = match kind {
         LineKind::Meta => (theme::MUTED, None, raw.starts_with("diff ")),
@@ -465,13 +660,25 @@ fn unified_lines(view: &DiffView, w: usize, focused: bool, tab: usize) -> Vec<Li
         };
         let note = fold_note(view, idx).unwrap_or_default();
         let text_w = w.saturating_sub(1 + gutter.len() + width(&note));
-        let text = slice_width(&clean(&l.raw, tab), view.hscroll, text_w);
-        let mut line = Line::from(vec![
+        let mut spans = vec![
             selection_bar(in_sel),
             Span::styled(gutter, theme::muted()),
             Span::styled(note, theme::muted().add_modifier(Modifier::ITALIC)),
-            Span::styled(text, style),
-        ]);
+        ];
+        match view.tokens_for(idx) {
+            Some(tokens) => {
+                // the +/-/space marker keeps the colour of the change, the code its own
+                let marker = l.raw.get(..1).unwrap_or(" ").to_string();
+                let mut pieces = vec![(style, marker)];
+                pieces.extend(token_pieces(tokens, tab));
+                spans.extend(slice_styled(&pieces, view.hscroll, text_w));
+            }
+            None => {
+                let text = slice_width(&clean(&l.raw, tab), view.hscroll, text_w);
+                spans.push(Span::styled(text, style));
+            }
+        }
+        let mut line = Line::from(spans);
         if let Some(bg) = bg {
             line = line.style(Style::new().bg(bg));
         }
@@ -502,13 +709,30 @@ fn cell(
     };
     let text_w = cell_w.saturating_sub(gutter.len());
     // the +/-/space marker is redundant: the column already says which side it is
-    let body = l.raw.get(1..).unwrap_or("");
-    let text = slice_width(&clean(body, tab), view.hscroll, text_w);
-    let pad = text_w.saturating_sub(width(&text));
-    vec![
-        Span::styled(gutter, theme::muted().patch(bg_style)),
-        Span::styled(format!("{text}{}", " ".repeat(pad)), style.patch(bg_style)),
-    ]
+    let mut spans = vec![Span::styled(gutter, theme::muted().patch(bg_style))];
+    let shown = match view.tokens_for(idx) {
+        Some(tokens) => {
+            let part = slice_styled(&token_pieces(tokens, tab), view.hscroll, text_w);
+            let shown: usize = part.iter().map(|s| width(&s.content)).sum();
+            spans.extend(
+                part.into_iter()
+                    .map(|s| Span::styled(s.content, s.style.patch(bg_style))),
+            );
+            shown
+        }
+        None => {
+            let body = l.raw.get(1..).unwrap_or("");
+            let text = slice_width(&clean(body, tab), view.hscroll, text_w);
+            let shown = width(&text);
+            spans.push(Span::styled(text, style.patch(bg_style)));
+            shown
+        }
+    };
+    spans.push(Span::styled(
+        " ".repeat(text_w.saturating_sub(shown)),
+        bg_style,
+    ));
+    spans
 }
 
 fn side_by_side_lines(view: &DiffView, w: usize, focused: bool, tab: usize) -> Vec<Line<'static>> {
@@ -671,7 +895,12 @@ index 111..222 100644
             .collect()
     }
 
-    fn draw(view: &mut DiffView, w: u16, layout: DiffLayout) -> Vec<String> {
+    fn draw_term(
+        view: &mut DiffView,
+        w: u16,
+        layout: DiffLayout,
+        syntax: Option<&'static str>,
+    ) -> Terminal<TestBackend> {
         let mut term = Terminal::new(TestBackend::new(w, 14)).unwrap();
         let mut hits = Hits::default();
         term.draw(|f| {
@@ -689,11 +918,16 @@ index 111..222 100644
                     layout,
                     unchanged: Unchanged::Fold,
                     tab_width: 4,
+                    syntax,
                 },
             )
         })
         .unwrap();
-        screen(&term)
+        term
+    }
+
+    fn draw(view: &mut DiffView, w: u16, layout: DiffLayout) -> Vec<String> {
+        screen(&draw_term(view, w, layout, None))
     }
 
     #[test]
@@ -879,6 +1113,7 @@ index 111..222 100644
             layout: DiffLayout::Unified,
             unchanged: Unchanged::Full,
             tab_width: 4,
+            syntax: None,
         };
         let draw_with = |term: &mut Terminal<TestBackend>, v: &mut DiffView, title: &str| {
             let mut hits = Hits::default();
@@ -912,5 +1147,261 @@ index 111..222 100644
             !long.contains("unified"),
             "no room for a label next to this title: {long}"
         );
+    }
+
+    // ------------------------------------------------------------ syntax colours
+
+    const RUST: &str = "diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,2 +1,2 @@
+ fn keep() {}
+-let old = 1;
++let new = \"two\";
+";
+
+    const THEME: Option<&str> = Some(syntax::DEFAULT_THEME);
+
+    /// The style of the first character of `word`, looked for from `needle` on to the end of the
+    /// first screen row that contains `needle`.
+    fn style_of(term: &Terminal<TestBackend>, needle: &str, word: &str) -> Style {
+        let buf = term.backend().buffer();
+        for y in 0..buf.area.height {
+            let cells: Vec<String> = (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect();
+            let line = cells.concat();
+            if let Some(at) = line.find(needle) {
+                let word_at = at + line[at..].find(word).expect("word after the needle");
+                let col = line[..word_at].chars().count();
+                return buf[(col as u16, y)].style();
+            }
+        }
+        panic!("{needle:?} is not on screen:\n{}", screen(term).join("\n"));
+    }
+
+    #[test]
+    fn code_is_coloured_by_language_in_the_unified_layout() {
+        let mut v = DiffView::default();
+        v.set_text(RUST, false);
+        let plain = screen(&draw_term(&mut v, 60, DiffLayout::Unified, None));
+        let term = draw_term(&mut v, 60, DiffLayout::Unified, THEME);
+        assert_eq!(screen(&term), plain, "colours never change the text");
+
+        let keyword = style_of(&term, "fn keep", "fn");
+        let name = style_of(&term, "fn keep", "keep");
+        assert_ne!(keyword.fg, name.fg, "the keyword has its own colour");
+        let string = style_of(&term, "+let new", "two");
+        assert_ne!(
+            string.fg,
+            Some(Color::Green),
+            "the string is not the flat add colour"
+        );
+        assert_ne!(string.fg, keyword.fg);
+    }
+
+    #[test]
+    fn added_and_removed_lines_keep_their_background_and_marker_colour() {
+        let mut v = DiffView::default();
+        v.set_text(RUST, false);
+        let term = draw_term(&mut v, 60, DiffLayout::Unified, THEME);
+        let add = style_of(&term, "+let new", "let");
+        assert_eq!(add.bg, Some(theme::ADD_BG));
+        let del = style_of(&term, "-let old", "let");
+        assert_eq!(del.bg, Some(theme::DEL_BG));
+        assert_eq!(style_of(&term, "+let new", "+").fg, Some(Color::Green));
+        assert_eq!(style_of(&term, "-let old", "-").fg, Some(Color::Red));
+        let ctx = style_of(&term, "fn keep", "fn");
+        assert!(
+            matches!(ctx.bg, None | Some(Color::Reset)),
+            "context lines have no tint: {ctx:?}"
+        );
+    }
+
+    #[test]
+    fn side_by_side_cells_are_coloured_and_still_padded_with_the_tint() {
+        let mut v = DiffView::default();
+        v.set_text(RUST, false);
+        let plain = screen(&draw_term(&mut v, 100, DiffLayout::SideBySide, None));
+        let term = draw_term(&mut v, 100, DiffLayout::SideBySide, THEME);
+        assert!(v.is_side_by_side());
+        assert_eq!(screen(&term), plain);
+        let new = style_of(&term, "let new", "let");
+        assert_eq!(new.bg, Some(theme::ADD_BG));
+        let string = style_of(&term, "let new", "two");
+        assert_ne!(string.fg, new.fg);
+        // the blank rest of the cell carries the tint too, so the band reaches the edge
+        let buf = term.backend().buffer();
+        let y = screen(&term)
+            .iter()
+            .position(|r| r.contains("let new"))
+            .unwrap();
+        assert_eq!(buf[(98, y as u16)].style().bg, Some(theme::ADD_BG));
+    }
+
+    #[test]
+    fn horizontal_scrolling_cuts_coloured_text_like_plain_text() {
+        let mut v = DiffView::default();
+        v.set_text(RUST, false);
+        for hscroll in [0, 1, 4, 9] {
+            v.hscroll = hscroll;
+            let plain = screen(&draw_term(&mut v, 40, DiffLayout::Unified, None));
+            let coloured = screen(&draw_term(&mut v, 40, DiffLayout::Unified, THEME));
+            assert_eq!(coloured, plain, "hscroll {hscroll}");
+        }
+    }
+
+    #[test]
+    fn turning_it_off_shows_plain_colours_again() {
+        let mut v = DiffView::default();
+        v.set_text(RUST, false);
+        draw_term(&mut v, 60, DiffLayout::Unified, THEME);
+        assert!(v.hl.tokens.is_some());
+        let term = draw_term(&mut v, 60, DiffLayout::Unified, None);
+        assert!(v.hl.tokens.is_none());
+        assert_eq!(style_of(&term, "+let new", "two").fg, Some(Color::Green));
+    }
+
+    #[test]
+    fn a_new_text_never_shows_the_old_colours() {
+        let mut v = DiffView::default();
+        v.set_text(RUST, false);
+        draw_term(&mut v, 60, DiffLayout::Unified, THEME);
+        let other = RUST.replace("keep", "other");
+        v.set_text(&other, false);
+        let term = draw_term(&mut v, 60, DiffLayout::Unified, THEME);
+        let tokens = v.hl.tokens.as_ref().unwrap();
+        assert_eq!(tokens.len(), v.diff.lines.len());
+        let idx = v
+            .diff
+            .lines
+            .iter()
+            .position(|l| l.raw.contains("other"))
+            .unwrap();
+        let text: String = tokens[idx]
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect();
+        assert!(text.contains("other"), "{text}");
+        assert!(screen(&term).iter().any(|r| r.contains("fn other")));
+    }
+
+    #[test]
+    fn combined_conflict_diffs_and_unknown_files_stay_plain() {
+        let mut v = DiffView::default();
+        v.set_text(
+            "diff --cc f.rs\n@@@ -1,2 -1,2 +1,6 @@@\n  fn a() {}\n",
+            false,
+        );
+        draw_term(&mut v, 60, DiffLayout::Unified, THEME);
+        assert!(
+            v.hl.tokens
+                .as_ref()
+                .is_none_or(|t| t.iter().all(|l| l.is_none()))
+        );
+        let mut v = DiffView::default();
+        v.set_text(&RUST.replace("lib.rs", "notes.zzz9"), false);
+        draw_term(&mut v, 60, DiffLayout::Unified, THEME);
+        assert!(v.hl.tokens.as_ref().unwrap().iter().all(|l| l.is_none()));
+    }
+
+    /// Draw until the background run has delivered its colours.
+    fn wait_for_colours(v: &mut DiffView) {
+        for _ in 0..500 {
+            draw_term(v, 60, DiffLayout::Unified, THEME);
+            if v.hl.tokens.is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the highlight never finished");
+    }
+
+    #[test]
+    fn colours_arrive_from_a_background_thread_and_are_cached() {
+        let mut v = DiffView::default();
+        v.hl.background = true;
+        v.set_text(RUST, false);
+        // the first frame is plain: the work has only just been handed to the thread
+        let term = draw_term(&mut v, 60, DiffLayout::Unified, THEME);
+        assert!(v.highlighting() || v.hl.tokens.is_some());
+        assert_eq!(
+            screen(&term)
+                .iter()
+                .filter(|r| r.contains("let new"))
+                .count(),
+            1
+        );
+        wait_for_colours(&mut v);
+        assert!(v.hl.job.is_none());
+        assert!(!v.highlighting(), "nothing left to wait for");
+
+        // switching away and back is instant: no new job is started
+        let other = RUST.replace("keep", "other");
+        v.set_text(&other, false);
+        wait_for_colours(&mut v);
+        v.set_text(RUST, false);
+        draw_term(&mut v, 60, DiffLayout::Unified, THEME);
+        assert!(
+            v.hl.tokens.is_some(),
+            "served from the cache on the first frame"
+        );
+        assert!(v.hl.job.is_none());
+    }
+
+    #[test]
+    fn long_diffs_are_coloured_in_two_steps_and_end_up_complete() {
+        let mut text = String::from("diff --git a/big.rs b/big.rs\n--- a/big.rs\n+++ b/big.rs\n");
+        let n = syntax::HEAD_LINES + 200;
+        text.push_str(&format!("@@ -0,0 +1,{n} @@\n"));
+        for i in 0..n {
+            text.push_str(&format!("+fn f{i}() {{}}\n"));
+        }
+        let mut v = DiffView::default();
+        v.hl.background = true;
+        v.set_text(&text, false);
+        let mut finished = false;
+        for _ in 0..1000 {
+            draw_term(&mut v, 60, DiffLayout::Unified, THEME);
+            if v.hl.tokens.is_some() && v.hl.job.is_none() {
+                finished = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(finished, "the highlight never finished");
+        let tokens = v.hl.tokens.as_ref().unwrap();
+        assert!(
+            tokens.last().unwrap().is_some(),
+            "the last line is coloured too"
+        );
+        assert_eq!(v.hl.cache.len(), 1, "only the finished result is cached");
+    }
+
+    #[test]
+    fn replacing_the_text_cancels_the_running_job() {
+        let mut v = DiffView::default();
+        v.hl.background = true;
+        v.set_text(RUST, false);
+        draw_term(&mut v, 60, DiffLayout::Unified, THEME);
+        let cancel = v.hl.job.as_ref().map(|j| j.cancel.clone());
+        v.set_text(&RUST.replace("keep", "other"), false);
+        draw_term(&mut v, 60, DiffLayout::Unified, THEME);
+        if let Some(c) = cancel {
+            assert!(c.load(Ordering::Relaxed), "the old run was told to stop");
+        }
+        wait_for_colours(&mut v);
+    }
+
+    #[test]
+    fn the_cache_keeps_a_limited_number_of_results() {
+        let mut v = DiffView::default();
+        for i in 0..(CACHE + 5) {
+            v.set_text(&RUST.replace("keep", &format!("n{i}")), false);
+            draw_term(&mut v, 60, DiffLayout::Unified, THEME);
+        }
+        assert_eq!(v.hl.cache.len(), CACHE);
     }
 }

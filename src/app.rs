@@ -19,6 +19,7 @@ use crate::popup::{
 use crate::settings::{Settings, Unchanged};
 use crate::snapshot::Snapshot;
 use crate::switcher::Switcher;
+use crate::syntax;
 use crate::views;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -331,6 +332,7 @@ impl App {
             layout: self.settings.diff_layout,
             unchanged: self.settings.unchanged,
             tab_width: self.settings.tab_width as usize,
+            syntax: syntax::resolve(&self.settings.syntax_theme),
         }
     }
 
@@ -479,13 +481,20 @@ impl App {
     /// How long the main loop may sleep: short while something is loading so the spinner and
     /// results show up promptly.
     pub fn poll_wait(&self) -> Duration {
-        if views::history::busy(&self.history) {
+        if views::history::busy(&self.history) || self.highlighting() {
             Duration::from_millis(15)
         } else if self.task.is_some() {
             Duration::from_millis(40)
         } else {
             Duration::from_millis(100)
         }
+    }
+
+    /// Some diff is still being coloured in the background.
+    fn highlighting(&self) -> bool {
+        self.changes.diff.highlighting()
+            || self.history.diff.highlighting()
+            || self.stash_view.diff.highlighting()
     }
 
     /// A local git operation is running: the work tree is changing, so input waits.

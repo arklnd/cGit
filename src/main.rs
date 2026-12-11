@@ -14,6 +14,7 @@ mod popup;
 mod settings;
 mod snapshot;
 mod switcher;
+mod syntax;
 mod theme;
 mod ui;
 mod util;

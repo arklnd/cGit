@@ -9,11 +9,13 @@ use crate::action::{Action, GitCmd};
 use crate::app::{App, Tab};
 use crate::git::BranchKind;
 use crate::git::config::{ConfigScope, Identity, Remote};
+use crate::git::diff::LineKind;
 use crate::hits::Pane;
 use crate::listview::{RowList, Scroll, render_rows};
 use crate::popup::{ConfirmPopup, InputPopup, Popup};
 use crate::settings::Settings;
 use crate::settings::{CONTEXT_CHOICES, DiffLayout, TAB_CHOICES, Unchanged, cycle};
+use crate::syntax;
 use crate::theme;
 use crate::util::{shorten_left, truncate, width};
 use crate::views::{pane_block, title};
@@ -51,6 +53,7 @@ pub enum Row {
     IgnoreWhitespace,
     Context,
     TabWidth,
+    SyntaxTheme,
     Mouse,
     Remote(usize),
     AddRemote,
@@ -87,6 +90,7 @@ pub fn rows(st: &State) -> Vec<Row> {
         Row::IgnoreWhitespace,
         Row::Context,
         Row::TabWidth,
+        Row::SyntaxTheme,
         Row::Header("Interface"),
         Row::Mouse,
         Row::Header("Remotes"),
@@ -112,6 +116,7 @@ pub fn is_option_row(st: &State, index: usize) -> bool {
                 | Row::IgnoreWhitespace
                 | Row::Context
                 | Row::TabWidth
+                | Row::SyntaxTheme
                 | Row::Mouse
         )
     )
@@ -234,6 +239,7 @@ fn adjust(app: &mut App, row: &Row, dir: isize) {
         Row::IgnoreWhitespace => s.ignore_whitespace = !s.ignore_whitespace,
         Row::Context => s.context_lines = cycle(&CONTEXT_CHOICES, s.context_lines, dir),
         Row::TabWidth => s.tab_width = cycle(&TAB_CHOICES, s.tab_width, dir),
+        Row::SyntaxTheme => s.syntax_theme = syntax::cycle_theme(&s.syntax_theme, dir),
         Row::Mouse => s.mouse = !s.mouse,
         _ => return,
     }
@@ -578,6 +584,18 @@ fn row_line(ctx: &Ctx, row: &Row, w: usize, remote_name_w: usize) -> Line<'stati
                 Style::new().add_modifier(Modifier::BOLD),
             ),
         ]),
+        Row::SyntaxTheme => Line::from(vec![
+            Span::raw("   "),
+            label("Syntax colors", 20),
+            if s.syntax_theme == syntax::OFF {
+                Span::styled("‹ off ›", theme::muted())
+            } else {
+                Span::styled(
+                    format!("‹ {} ›", s.syntax_theme),
+                    Style::new().add_modifier(Modifier::BOLD),
+                )
+            },
+        ]),
         Row::Remote(i) => {
             let Some(r) = ctx.remotes.get(*i) else {
                 return Line::raw("");
@@ -612,6 +630,34 @@ fn keys(pairs: &[(&str, &str)]) -> Vec<Line<'static>> {
                 Span::styled(format!("{k:<10}"), Style::new().fg(theme::ACCENT)),
                 Span::raw(d.to_string()),
             ])
+        })
+        .collect()
+}
+
+/// A few lines of code as they look in a diff with the chosen theme.
+fn syntax_preview(setting: &str) -> Vec<Line<'static>> {
+    let theme_name = syntax::resolve(setting);
+    syntax::preview(theme_name.unwrap_or(syntax::DEFAULT_THEME))
+        .into_iter()
+        .map(|(kind, tokens)| {
+            let (marker, bg, fg) = match kind {
+                LineKind::Add => ('+', Some(theme::ADD_BG), Color::Green),
+                LineKind::Del => ('-', Some(theme::DEL_BG), Color::Red),
+                _ => (' ', None, Color::Reset),
+            };
+            let mut spans = vec![Span::styled(format!(" {marker} "), Style::new().fg(fg))];
+            spans.extend(tokens.into_iter().map(|t| {
+                let style = if theme_name.is_some() {
+                    t.style
+                } else {
+                    Style::new().fg(fg)
+                };
+                Span::styled(t.text, style)
+            }));
+            match bg {
+                Some(bg) => Line::from(spans).style(Style::new().bg(bg)),
+                None => Line::from(spans),
+            }
         })
         .collect()
 }
@@ -759,6 +805,39 @@ fn draw_details(app: &App, f: &mut Frame, area: Rect) {
             lines.push(kv("Choices", TAB_CHOICES.map(|c| c.to_string()).join("  ")));
             lines.push(Line::raw(""));
             lines.extend(keys(&[("Enter l", "next"), ("h", "previous")]));
+        }
+        Row::SyntaxTheme => {
+            let setting = app.settings.syntax_theme.as_str();
+            lines.push(bold("Syntax colors"));
+            lines.push(Line::styled(
+                "Global: applies to every diff in every tab.",
+                Style::new().fg(theme::ACCENT),
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "Colours code in diffs by language, using the same grammars as bat. The language comes from the file name; unknown files stay plain.",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(kv(
+                "Theme",
+                if setting == syntax::OFF {
+                    "off".to_string()
+                } else {
+                    format!(
+                        "{setting}  ({} to choose from)",
+                        syntax::theme_names().len()
+                    )
+                },
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(syntax_preview(setting));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "Pick a theme made for your terminal background: light themes need a light terminal. Colours appear a moment after a diff opens, and very long lines are left plain.",
+                theme::muted(),
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[("Enter l", "next theme"), ("h", "previous")]));
         }
         Row::Remote(i) => {
             if let Some(r) = app.settings_view.remotes.get(i) {
@@ -1208,6 +1287,106 @@ mod tests {
         let again = App::new_with(r.git.clone(), Settings::load(&path), Some(path));
         assert_eq!(again.git.diff.context, 1);
         assert!(again.git.diff.ignore_ws);
+    }
+
+    #[test]
+    fn syntax_theme_steps_through_off_and_every_theme_and_is_saved() {
+        let r = TestRepo::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.conf");
+        let mut app = App::new_with(r.git.clone(), Settings::default(), Some(path.clone()));
+        app.set_tab(Tab::Settings);
+        assert_eq!(app.settings.syntax_theme, syntax::DEFAULT_THEME);
+
+        select(&mut app, Row::SyntaxTheme);
+        key(&mut app, KeyCode::Enter);
+        let after_default = syntax::cycle_theme(syntax::DEFAULT_THEME, 1);
+        assert_eq!(app.settings.syntax_theme, after_default);
+        press(&mut app, 'h');
+        assert_eq!(app.settings.syntax_theme, syntax::DEFAULT_THEME);
+        assert_eq!(Settings::load(&path).syntax_theme, syntax::DEFAULT_THEME);
+
+        // walking backwards from the first theme reaches `off`, then the last theme
+        app.update_settings(Settings {
+            syntax_theme: syntax::theme_names()[0].to_string(),
+            ..app.settings.clone()
+        });
+        press(&mut app, 'h');
+        assert_eq!(app.settings.syntax_theme, syntax::OFF);
+        assert_eq!(Settings::load(&path).syntax_theme, syntax::OFF);
+        press(&mut app, 'h');
+        assert_eq!(
+            app.settings.syntax_theme,
+            *syntax::theme_names().last().unwrap()
+        );
+        assert!(is_option_row(
+            &app.settings_view,
+            app.settings_view.selected
+        ));
+    }
+
+    #[test]
+    fn the_syntax_row_names_the_theme_and_previews_it() {
+        let r = TestRepo::new();
+        let mut app = open_settings(&r);
+        select(&mut app, Row::SyntaxTheme);
+        let screen = render(&mut app, 130, 34);
+        assert!(
+            screen.contains("Syntax colors") && screen.contains("‹ OneHalfDark ›"),
+            "{screen}"
+        );
+        assert!(screen.contains("fn count(p: &str)"), "{screen}");
+        assert!(
+            screen.contains("- ") && screen.contains("let n = 0;"),
+            "{screen}"
+        );
+        assert!(screen.contains("+     let n: usize"), "{screen}");
+
+        let mut s = app.settings.clone();
+        s.syntax_theme = syntax::OFF.to_string();
+        app.update_settings(s);
+        let screen = render(&mut app, 130, 34);
+        assert!(screen.contains("‹ off ›"), "{screen}");
+        assert!(
+            screen.contains("fn count(p: &str)"),
+            "the preview stays readable"
+        );
+    }
+
+    #[test]
+    fn diffs_are_coloured_by_language_and_the_setting_turns_it_off() {
+        use ratatui::style::Color;
+        use ratatui::{Terminal, backend::TestBackend};
+        let r = TestRepo::new();
+        r.commit_file("a.rs", "fn a() {}\n", "init");
+        r.write("a.rs", "fn a() { 1 }\n");
+        let mut app = App::new(r.git.clone());
+        app.set_tab(Tab::Changes);
+
+        let keyword_colour = |app: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(130, 30)).unwrap();
+            term.draw(|f| crate::ui::draw(f, app)).unwrap();
+            let buf = term.backend().buffer().clone();
+            // the added line `+fn a() { 1 }`: look at the `fn`
+            for y in 0..buf.area.height {
+                let line: Vec<String> = (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect();
+                let text = line.concat();
+                if let Some(at) = text.find("+fn a() { 1 }") {
+                    let col = text[..at].chars().count() + 1;
+                    return buf[(col as u16, y)].style().fg;
+                }
+            }
+            panic!("the added line is not on screen");
+        };
+        let coloured = keyword_colour(&mut app);
+        assert!(matches!(coloured, Some(Color::Rgb(..))), "{coloured:?}");
+
+        let mut s = app.settings.clone();
+        s.syntax_theme = syntax::OFF.to_string();
+        app.update_settings(s);
+        assert_eq!(keyword_colour(&mut app), Some(Color::Green));
     }
 
     #[test]

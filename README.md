@@ -20,7 +20,7 @@ Requires `git` on your `PATH`. Press `?` inside the app for the key reference.
 | **2 History** | Commit graph drawn with rounded box characters (`●` commit, `○` merge, `◉` HEAD, `│ ╭ ╮ ╰ ╯ ├ ┤ ┬ ┴ ┼ ─` for lanes, forks, merges and crossings), one row per commit, one color per branch, plus branch/tag/remote badges. Commit details, per-file diffs with `+/−` counts, zoom mode, search, all-branches vs current-branch scope, older commits are paged in on demand, and details load in the background so scrolling stays smooth. Checkout, branch here, tag, cherry-pick, revert, reset (soft/mixed/hard), copy hash. |
 | **3 Branches** | Local, remote and tag lists with ahead/behind, what is unique to each side, switch, create, rename, delete (local, remote, tag), merge (ff / no-ff / squash), rebase. |
 | **4 Stashes** | List, preview the diff, new stash (includes untracked files), apply, pop, drop, branch from stash. |
-| **6 Settings** | **Git identity**: view and edit `user.name` / `user.email` for *this repository* and *globally*, see which one wins, remove a value. **Diff options**: unified or **side-by-side** layout, **fold unchanged areas or show the whole file**, ignore whitespace, context lines, tab width (all global: they apply to every diff in every tab). **Interface**: turn mouse support on or off. **Remotes**: list, add, change URL, rename, remove, and fetch a single remote. |
+| **6 Settings** | **Git identity**: view and edit `user.name` / `user.email` for *this repository* and *globally*, see which one wins, remove a value. **Diff options**: unified or **side-by-side** layout, **fold unchanged areas or show the whole file**, ignore whitespace, context lines, tab width and the **syntax colour theme** with a live preview (all global: they apply to every diff in every tab). **Interface**: turn mouse support on or off. **Remotes**: list, add, change URL, rename, remove, and fetch a single remote. |
 | **5 Conflicts** | Resolve each hunk with *current / incoming / both / neither*, undo, save and stage; take a whole side; keep/remove files for delete conflicts; continue, abort or skip the running merge, rebase, cherry-pick or revert. Conflicts found after any operation take you here automatically. |
 | **Branch switcher** (`b`) | Fuzzy-searchable popup with match highlighting, All/Local/Remote/Tags filters, ahead/behind and last-commit preview. Remote branches become tracking branches, and typing an unknown name offers *Create branch*. |
 
@@ -78,7 +78,7 @@ Global: `1`-`6` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` 
 |---|---|
 | `j` `k` | move between settings |
 | `Enter` | edit an identity value · toggle/cycle a diff option · fetch the selected remote |
-| `h` `l` | previous / next choice for context lines and tab width |
+| `h` `l` | previous / next choice for context lines, tab width and syntax theme |
 | `e` | edit an identity value or a remote's URL |
 | `x` | remove an identity value from that scope |
 | `a` `R` `d` | add / rename / remove a remote |
@@ -117,6 +117,19 @@ identity settings and keeps your commit message for when you are back.
 * **Diff options are global, with shortcuts where you need them.** Layout and fold/full are one
   setting each, stored once and used by every diff in every tab. The chips in each diff header and
   the `w` / `z` keys are just shortcuts to those same settings.
+
+* **Syntax colours come from real grammars.** Code in diffs is coloured with `syntect` using the
+  grammars and themes that `bat` ships (via `two-face`, pure Rust, no C dependency), so TypeScript,
+  TOML, Dockerfile, YAML and the rest work; the language comes from the file name, unknown files
+  stay plain. A diff only shows fragments of a file, so every hunk gets two fresh highlighters, one
+  fed the old side (context and removed lines) and one the new side (context and added lines):
+  a `/* ... */` that opens in a removed line does not colour the added lines, and context shows
+  the new side. In whole-file mode (`z`) the file is one hunk, so the colouring is exact.
+  Highlighting never blocks the UI: it runs on a background thread per diff (the first screenful
+  is coloured first on long diffs), is cancelled when you move on, is cached per diff and
+  stops after two seconds on huge diffs, leaving the rest plain. The changed lines keep their
+  green and red tint behind the colours. Pick a theme (or `off`) in Settings; `syntax_theme` in
+  `settings.conf`.
 
 * **Side-by-side diffs** pair each run of removed lines with the lines that replace them; extra
   lines leave the other side blank. They apply to the Changes, History and Stashes tabs, fall
@@ -158,7 +171,8 @@ src/settings.rs  cGit's own display options and their file format
 src/views/     one module per tab: state, key handling, drawing
 src/popup.rs   input / confirm / menu / message / help / commit popups
 src/switcher.rs  the branch switcher widget
-src/diffview.rs  reusable scrollable diff widget: unified + side-by-side, hunk selection
+src/diffview.rs  reusable scrollable diff widget: unified + side-by-side, hunk selection, colours
+src/syntax.rs  syntax highlighting of diff lines (syntect + bat's grammars and themes)
 src/hits.rs    clickable regions registered while drawing; src/mouse.rs turns events into actions
 src/listview.rs  virtualized list renderer + scrollbars; src/jobs.rs + src/cache.rs background loading
 src/app.rs     application state, refresh logic, command execution, error recovery

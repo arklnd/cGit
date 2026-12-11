@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::syntax;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum DiffLayout {
     #[default]
@@ -101,6 +103,8 @@ pub struct Settings {
     pub ignore_whitespace: bool,
     pub context_lines: u8,
     pub tab_width: u8,
+    /// Syntax colour theme for code in diffs, or `off`.
+    pub syntax_theme: String,
     /// Capture the mouse (click, wheel, drag). Off lets the terminal select text again.
     pub mouse: bool,
 }
@@ -113,6 +117,7 @@ impl Default for Settings {
             ignore_whitespace: false,
             context_lines: 3,
             tab_width: 4,
+            syntax_theme: syntax::DEFAULT_THEME.to_string(),
             mouse: true,
         }
     }
@@ -148,6 +153,11 @@ impl Settings {
                     }
                 }
                 "ignore_whitespace" => s.ignore_whitespace = v == "true",
+                "syntax_theme" => {
+                    if syntax::is_choice(v) {
+                        s.syntax_theme = v.to_string();
+                    }
+                }
                 "mouse" => s.mouse = v != "false",
                 "context_lines" => {
                     if let Ok(n) = v.parse::<u8>() {
@@ -173,12 +183,14 @@ impl Settings {
              ignore_whitespace = {}\n\
              context_lines = {}\n\
              tab_width = {}\n\
+             syntax_theme = {}\n\
              mouse = {}\n",
             self.diff_layout.key(),
             self.unchanged.key(),
             self.ignore_whitespace,
             self.context_lines,
             self.tab_width,
+            self.syntax_theme,
             self.mouse
         )
     }
@@ -221,9 +233,21 @@ mod tests {
             ignore_whitespace: true,
             context_lines: 8,
             tab_width: 2,
+            syntax_theme: "Dracula".to_string(),
             mouse: false,
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
+    }
+
+    #[test]
+    fn syntax_theme_can_be_off_and_unknown_names_are_ignored() {
+        assert_eq!(Settings::default().syntax_theme, syntax::DEFAULT_THEME);
+        assert_eq!(Settings::parse("syntax_theme = off").syntax_theme, "off");
+        assert_eq!(Settings::parse("syntax_theme = Nord").syntax_theme, "Nord");
+        assert_eq!(
+            Settings::parse("syntax_theme = fancy pants").syntax_theme,
+            syntax::DEFAULT_THEME
+        );
     }
 
     #[test]

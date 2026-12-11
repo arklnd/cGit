@@ -183,10 +183,8 @@ impl App {
                 }
             }
             Pane::ConflictList => self.conflicts.focus = views::conflicts::Focus::List,
-            Pane::ConflictDoc => {
-                if self.conflicts.doc.is_some() {
-                    self.conflicts.focus = views::conflicts::Focus::Doc;
-                }
+            Pane::ConflictDoc if self.conflicts.doc.is_some() => {
+                self.conflicts.focus = views::conflicts::Focus::Doc;
             }
             _ => {}
         }

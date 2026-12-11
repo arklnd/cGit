@@ -5,7 +5,7 @@
 //! stands still.
 
 use crate::git::log::LogScope;
-use crate::git::{Branch, Git, LogRow, RepoState, Stash};
+use crate::git::{Branch, Commit, Git, RepoState, Stash};
 
 pub struct Snapshot {
     pub status_raw: Result<String, String>,
@@ -16,7 +16,7 @@ pub struct Snapshot {
     /// The history scope and page size the log was fetched for.
     pub scope: LogScope,
     pub limit: usize,
-    pub log: Result<Vec<LogRow>, String>,
+    pub log: Result<Vec<Commit>, String>,
 }
 
 fn died<T>() -> Result<T, String> {

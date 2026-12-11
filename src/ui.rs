@@ -715,3 +715,39 @@ mod busy_screens {
         );
     }
 }
+
+#[cfg(test)]
+mod graph_screens {
+    use super::tests::render;
+    use super::*;
+    use crate::git::testutil::TestRepo;
+
+    #[test]
+    #[ignore = "prints screens for eyeballing: cargo test dump_history_graph -- --ignored --nocapture"]
+    fn dump_history_graph() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "0\n", "initial commit");
+        r.commit_file("a.txt", "1\n", "second on main");
+        r.sh(&["switch", "-q", "-c", "feature/login"]);
+        r.commit_file("login.rs", "1\n", "add login form");
+        r.sh(&["switch", "-q", "main"]);
+        r.sh(&["switch", "-q", "-c", "feature/search"]);
+        r.commit_file("search.rs", "1\n", "add search box");
+        r.commit_file("search.rs", "2\n", "debounce search");
+        r.sh(&["switch", "-q", "main"]);
+        r.commit_file("a.txt", "2\n", "fix typo on main");
+        r.sh(&["merge", "-q", "--no-ff", "--no-edit", "feature/login"]);
+        r.sh(&["switch", "-q", "-c", "hotfix"]);
+        r.commit_file("hot.rs", "1\n", "urgent hotfix");
+        r.sh(&["switch", "-q", "feature/search"]);
+        r.commit_file("search.rs", "3\n", "highlight matches");
+        r.sh(&["switch", "-q", "main"]);
+        r.sh(&["merge", "-q", "--no-ff", "--no-edit", "hotfix"]);
+        r.sh(&["merge", "-q", "--no-ff", "--no-edit", "feature/search"]);
+        r.commit_file("a.txt", "3\n", "release notes");
+        r.sh(&["tag", "v1.0"]);
+        let mut app = App::new(r.git.clone());
+        app.set_tab(Tab::History);
+        println!("{}", render(&mut app, 100, 22));
+    }
+}

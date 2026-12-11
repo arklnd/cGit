@@ -95,16 +95,14 @@ pub fn parse_status(raw: &str) -> Status {
                     });
                 }
             }
-            b'?' => {
-                if rec.len() > 2 {
-                    status.entries.push(FileEntry {
-                        path: rec[2..].to_string(),
-                        orig_path: None,
-                        index: '?',
-                        worktree: '?',
-                        kind: EntryKind::Untracked,
-                    });
-                }
+            b'?' if rec.len() > 2 => {
+                status.entries.push(FileEntry {
+                    path: rec[2..].to_string(),
+                    orig_path: None,
+                    index: '?',
+                    worktree: '?',
+                    kind: EntryKind::Untracked,
+                });
             }
             _ => {}
         }

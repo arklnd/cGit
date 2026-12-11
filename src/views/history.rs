@@ -13,7 +13,9 @@ use crate::app::App;
 use crate::cache::Lru;
 use crate::diffview::{self, DiffSlot, DiffView, ViewOpts};
 use crate::git::log::LogScope;
-use crate::git::{Commit, CommitFile, Git, LogRow, RefKind, RefLabel};
+use crate::git::{Commit, CommitFile, Git, RefKind, RefLabel};
+use crate::graph::{self, Graph};
+use crate::graphview;
 use crate::hits::{Hits, Pane};
 use crate::jobs::JobResult;
 use crate::listview::{RowList, Scroll, render_rows};
@@ -48,13 +50,12 @@ pub struct Want {
 
 #[derive(Default)]
 pub struct State {
-    pub rows: Vec<LogRow>,
-    /// Row index of every commit (graph-only rows are skipped).
-    pub commits: Vec<usize>,
+    /// Loaded commits, newest first (topological order).
+    pub commits: Vec<Commit>,
+    /// Lane layout of `commits`, computed once per load.
+    pub graph: Graph,
     pub selected: usize,
     pub graph_scroll: Scroll,
-    /// Widest graph prefix, measured once per load instead of on every frame.
-    pub graph_width: usize,
     pub scope: LogScope,
     pub limit: usize,
     pub exhausted: bool,
@@ -86,12 +87,8 @@ const DEBOUNCE: Duration = Duration::from_millis(70);
 /// Diffs bigger than this are not cached.
 const MAX_CACHED_DIFF: usize = 2_000_000;
 
-fn commit_at(st: &State, i: usize) -> Option<&Commit> {
-    st.commits.get(i).and_then(|&r| st.rows[r].commit.as_ref())
-}
-
 pub fn selected_commit(st: &State) -> Option<&Commit> {
-    commit_at(st, st.selected)
+    st.commits.get(st.selected)
 }
 
 pub fn reload(app: &mut App) {
@@ -103,31 +100,19 @@ pub fn reload(app: &mut App) {
     }
 }
 
-fn apply_rows(app: &mut App, rows: Vec<LogRow>, limit: usize) {
+fn apply_rows(app: &mut App, commits: Vec<Commit>, limit: usize) {
     // looking at the newest commit? keep following the tip after commits, pulls and checkouts
     let keep = selected_commit(&app.history)
         .filter(|_| app.history.selected > 0)
         .map(|c| c.hash.clone());
     let st = &mut app.history;
-    st.commits = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.commit.is_some())
-        .map(|(i, _)| i)
-        .collect();
-    st.exhausted = st.commits.len() < limit;
-    st.graph_width = rows
-        .iter()
-        .map(|r| r.graph.trim_end().chars().count())
-        .max()
-        .unwrap_or(2);
-    st.rows = rows;
+    st.exhausted = commits.len() < limit;
+    st.graph = graph::layout(&commits);
     st.selected = keep
-        .and_then(|h| {
-            (0..st.commits.len()).find(|&i| commit_at(st, i).is_some_and(|c| c.hash == h))
-        })
+        .and_then(|h| commits.iter().position(|c| c.hash == h))
         .unwrap_or(0)
-        .min(st.commits.len().saturating_sub(1));
+        .min(commits.len().saturating_sub(1));
+    st.commits = commits;
 }
 
 fn load_detail(git: &Git, commit: &Commit) -> Detail {
@@ -347,7 +332,7 @@ pub fn on_diff(
 }
 
 /// Apply a log fetched together with a refresh, unless the scope was changed in the meantime.
-pub fn apply_log(app: &mut App, scope: LogScope, limit: usize, rows: Vec<LogRow>) {
+pub fn apply_log(app: &mut App, scope: LogScope, limit: usize, rows: Vec<Commit>) {
     if scope != app.history.scope {
         return;
     }
@@ -355,7 +340,7 @@ pub fn apply_log(app: &mut App, scope: LogScope, limit: usize, rows: Vec<LogRow>
     apply_rows(app, rows, limit);
 }
 
-pub fn on_log(app: &mut App, scope: LogScope, limit: usize, rows: Result<Vec<LogRow>, String>) {
+pub fn on_log(app: &mut App, scope: LogScope, limit: usize, rows: Result<Vec<Commit>, String>) {
     app.history.loading_more = false;
     if scope != app.history.scope || limit != app.history.limit {
         return; // superseded, e.g. the scope was toggled meanwhile
@@ -378,7 +363,7 @@ pub fn maybe_load_more(app: &mut App) {
         return;
     }
     let by_selection = st.selected + 25 >= st.commits.len();
-    let by_viewport = st.graph_scroll.offset + st.graph_scroll.cap + 40 >= st.rows.len();
+    let by_viewport = st.graph_scroll.offset + st.graph_scroll.cap + 40 >= st.commits.len();
     if !(by_selection || by_viewport) {
         return;
     }
@@ -422,7 +407,7 @@ fn find(app: &mut App, dir: isize, include_current: bool) {
     for step in 0..n {
         let off = if include_current { step } else { step + 1 };
         let i = (start + dir * off).rem_euclid(n) as usize;
-        if commit_at(&app.history, i).is_some_and(|c| matches(c, &q)) {
+        if app.history.commits.get(i).is_some_and(|c| matches(c, &q)) {
             app.history.selected = i;
             return;
         }
@@ -711,38 +696,6 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     }
 }
 
-fn graph_spans(
-    graph: &str,
-    gw: usize,
-    is_commit: bool,
-    merge: bool,
-    head: bool,
-) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let mut n = 0;
-    for (i, c) in graph.trim_end().chars().enumerate() {
-        if i >= gw {
-            break;
-        }
-        n += 1;
-        let color = theme::GRAPH_COLORS[(i / 2) % theme::GRAPH_COLORS.len()];
-        let (ch, style) = match c {
-            '*' if is_commit && head => ('◉', Style::new().fg(color).add_modifier(Modifier::BOLD)),
-            '*' if merge => ('◆', Style::new().fg(color).add_modifier(Modifier::BOLD)),
-            '*' => ('●', Style::new().fg(color)),
-            '|' => ('│', Style::new().fg(color)),
-            '/' => ('╱', Style::new().fg(color)),
-            '\\' => ('╲', Style::new().fg(color)),
-            '_' | '-' => ('─', Style::new().fg(color)),
-            '.' => ('┬', Style::new().fg(color)),
-            other => (other, Style::new()),
-        };
-        spans.push(Span::styled(ch.to_string(), style));
-    }
-    spans.push(Span::raw(" ".repeat(gw.saturating_sub(n) + 1)));
-    spans
-}
-
 fn badge(r: &RefLabel) -> Span<'static> {
     let (fg, bg) = match r.kind {
         RefKind::Head => (Color::Black, Color::White),
@@ -763,12 +716,10 @@ fn badge(r: &RefLabel) -> Span<'static> {
     Span::styled(text, style)
 }
 
-fn row_line(row: &LogRow, gw: usize, w: usize) -> Line<'static> {
-    let Some(c) = &row.commit else {
-        return Line::from(graph_spans(&row.graph, gw, false, false, false));
-    };
-    let mut spans = graph_spans(&row.graph, gw, true, c.is_merge(), c.is_head());
-    let mut used = gw + 1;
+/// One commit as text. The first `gw` columns stay blank: the graph canvas is drawn over them.
+fn row_line(c: &Commit, gw: usize, w: usize) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ".repeat(gw))];
+    let mut used = gw;
 
     spans.push(Span::styled(
         c.short().to_string(),
@@ -835,7 +786,7 @@ fn draw_graph(st: &mut State, hits: &mut Hits, f: &mut Frame, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    if st.rows.is_empty() {
+    if st.commits.is_empty() {
         f.render_widget(
             Paragraph::new("No commits yet")
                 .alignment(Alignment::Center)
@@ -846,21 +797,39 @@ fn draw_graph(st: &mut State, hits: &mut Hits, f: &mut Frame, area: Rect) {
     }
 
     let w = inner.width as usize;
-    let gw = st.graph_width.clamp(2, (w / 3).max(4));
+    let gw = graphview::width_for(&st.graph).clamp(3, (w / 3).max(4));
     let spec = RowList {
         pane: Pane::HistoryGraph,
         outer: area,
         inner,
-        total: st.rows.len(),
+        total: st.commits.len(),
         row_h: 1,
-        selected: st.commits.get(st.selected).copied(),
+        selected: Some(st.selected),
         highlight: theme::selected(),
     };
-    let (rows, commits) = (&st.rows, &st.commits);
+    let commits = &st.commits;
     render_rows(f, hits, &spec, &mut st.graph_scroll, |row| {
-        let item = ListItem::new(row_line(&rows[row], gw, w));
-        (item, commits.binary_search(&row).ok())
+        (ListItem::new(row_line(&commits[row], gw, w)), Some(row))
     });
+
+    // the graph is drawn over the blank left part of the rows
+    let offset = st.graph_scroll.offset;
+    let graph_area = Rect::new(inner.x, inner.y, gw as u16, inner.height);
+    graphview::render(f, graph_area, &st.graph, offset, |r| {
+        commits.get(r).is_some_and(|c| c.is_head())
+    });
+    // the canvas clears the background of its area: give the selected row its highlight back
+    let visible = st.graph_scroll.cap;
+    if st.selected >= offset && st.selected < offset + visible {
+        let row = Rect::new(
+            inner.x,
+            inner.y + (st.selected - offset) as u16,
+            gw as u16,
+            1,
+        );
+        f.buffer_mut()
+            .set_style(row, Style::new().bg(theme::SEL_BG));
+    }
 }
 
 fn detail_info(c: &Commit, d: &Detail, loading: bool) -> Vec<Line<'static>> {
@@ -1440,7 +1409,7 @@ mod perf {
         let settle = t.elapsed();
         println!(
             "{label:<28} draw {draw:>8.2?}/frame | held `j` {held:>8.2?}/step | settle after release {settle:>8.2?} | {} rows",
-            app.history.rows.len()
+            app.history.commits.len()
         );
     }
 

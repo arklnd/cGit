@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use super::{Commit, Git, LogRow, RefKind, RefLabel};
+use super::{Commit, Git, RefKind, RefLabel};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum LogScope {
@@ -11,12 +11,14 @@ pub enum LogScope {
     Head,
 }
 
-const FORMAT: &str = "--format=%x01%H%x1f%P%x1f%an%x1f%ae%x1f%cr%x1f%ci%x1f%D%x1f%s";
+const FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%cr%x1f%ci%x1f%D%x1f%s";
 
 impl Git {
-    pub fn log(&self, scope: &LogScope, limit: usize, remotes: &[String]) -> Result<Vec<LogRow>> {
+    /// Commits newest first, in topological order (children before parents) as the graph
+    /// layout needs.
+    pub fn log(&self, scope: &LogScope, limit: usize, remotes: &[String]) -> Result<Vec<Commit>> {
         let n = limit.to_string();
-        let mut args = vec!["log", "--graph", FORMAT, "-n", &n];
+        let mut args = vec!["log", "--topo-order", FORMAT, "-n", &n];
         match scope {
             LogScope::All => {
                 args.push("--exclude=refs/stash");
@@ -36,37 +38,23 @@ impl Git {
     }
 }
 
-pub fn parse_log(raw: &str, remotes: &[String]) -> Vec<LogRow> {
+pub fn parse_log(raw: &str, remotes: &[String]) -> Vec<Commit> {
     raw.lines()
-        .map(|line| match line.find('\x01') {
-            None => LogRow {
-                graph: line.to_string(),
-                commit: None,
-            },
-            Some(pos) => {
-                let graph = line[..pos].to_string();
-                let f: Vec<&str> = line[pos + 1..].split('\x1f').collect();
-                if f.len() < 8 {
-                    return LogRow {
-                        graph: line.to_string(),
-                        commit: None,
-                    };
-                }
-                let commit = Commit {
-                    hash: f[0].to_string(),
-                    parents: f[1].split_whitespace().map(|s| s.to_string()).collect(),
-                    author: f[2].to_string(),
-                    email: f[3].to_string(),
-                    rel_date: f[4].to_string(),
-                    date: f[5].to_string(),
-                    refs: parse_refs(f[6], remotes),
-                    subject: f[7..].join("\x1f"),
-                };
-                LogRow {
-                    graph,
-                    commit: Some(commit),
-                }
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split('\x1f').collect();
+            if f.len() < 8 {
+                return None;
             }
+            Some(Commit {
+                hash: f[0].to_string(),
+                parents: f[1].split_whitespace().map(|s| s.to_string()).collect(),
+                author: f[2].to_string(),
+                email: f[3].to_string(),
+                rel_date: f[4].to_string(),
+                date: f[5].to_string(),
+                refs: parse_refs(f[6], remotes),
+                subject: f[7..].join("\x1f"),
+            })
         })
         .collect()
 }
@@ -136,7 +124,7 @@ mod tests {
     }
 
     #[test]
-    fn graph_with_merge() {
+    fn log_is_topological_and_keeps_parents() {
         let r = TestRepo::new();
         r.commit_file("a.txt", "1\n", "base");
         r.sh(&["switch", "-q", "-c", "feat"]);
@@ -145,17 +133,18 @@ mod tests {
         r.commit_file("c.txt", "1\n", "main work");
         r.sh(&["merge", "-q", "--no-ff", "--no-edit", "feat"]);
 
-        let rows = r.git.log(&LogScope::All, 50, &[]).unwrap();
-        let commits: Vec<_> = rows.iter().filter_map(|r| r.commit.as_ref()).collect();
+        let commits = r.git.log(&LogScope::All, 50, &[]).unwrap();
         assert_eq!(commits.len(), 4);
         assert!(commits[0].is_merge());
         assert_eq!(commits[0].parents.len(), 2);
-        // merges produce extra graph-only rows
-        assert!(rows.iter().any(|r| r.commit.is_none()));
-        assert!(
-            rows.iter()
-                .all(|r| r.graph.chars().all(|c| "*|/\\ _-.".contains(c)))
-        );
+        // every commit comes before all of its parents
+        for (i, c) in commits.iter().enumerate() {
+            for p in &c.parents {
+                let j = commits.iter().position(|x| &x.hash == p).unwrap();
+                assert!(j > i, "{} must precede its parent", c.subject);
+            }
+        }
+        assert_eq!(commits.last().unwrap().subject, "base");
     }
 
     #[test]

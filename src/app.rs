@@ -1277,14 +1277,11 @@ mod tests {
         app.set_tab(Tab::History);
 
         // select "topic work" (history shows all branches)
-        let pos = (0..app.history.commits.len())
-            .find(|&i| {
-                let row = app.history.commits[i];
-                app.history.rows[row]
-                    .commit
-                    .as_ref()
-                    .is_some_and(|c| c.subject == "topic work")
-            })
+        let pos = app
+            .history
+            .commits
+            .iter()
+            .position(|c| c.subject == "topic work")
             .unwrap();
         app.history.selected = pos;
         app.sync();

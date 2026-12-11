@@ -51,7 +51,7 @@ pub fn rebuild(app: &mut App) {
             }
         }
         if !filter.is_empty() {
-            group.sort_by(|a, b| b.0.cmp(&a.0));
+            group.sort_by_key(|g| std::cmp::Reverse(g.0));
         }
         items.extend(group.into_iter().map(|(_, i)| i));
     }

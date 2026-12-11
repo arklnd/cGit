@@ -4,6 +4,8 @@ mod cache;
 mod diffview;
 mod editor;
 mod git;
+mod graph;
+mod graphview;
 mod hits;
 mod jobs;
 mod listview;

@@ -183,13 +183,6 @@ impl Commit {
 }
 
 #[derive(Clone, Debug)]
-pub struct LogRow {
-    /// Raw ASCII graph produced by `git log --graph`.
-    pub graph: String,
-    pub commit: Option<Commit>,
-}
-
-#[derive(Clone, Debug)]
 pub struct Stash {
     pub refname: String,
     pub message: String,

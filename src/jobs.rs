@@ -3,7 +3,7 @@
 
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use crate::git::{LogRow, log::LogScope};
+use crate::git::{Commit, log::LogScope};
 use crate::views::history::Detail;
 
 pub enum JobResult {
@@ -21,7 +21,7 @@ pub enum JobResult {
     Log {
         scope: LogScope,
         limit: usize,
-        rows: Result<Vec<LogRow>, String>,
+        rows: Result<Vec<Commit>, String>,
     },
 }
 

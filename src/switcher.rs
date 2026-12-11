@@ -143,7 +143,7 @@ impl Switcher {
                 positions,
             });
         }
-        self.matches.sort_by(|a, b| b.score.cmp(&a.score));
+        self.matches.sort_by_key(|m| std::cmp::Reverse(m.score));
         self.create_row = !q.is_empty()
             && !self
                 .items

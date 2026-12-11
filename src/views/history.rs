@@ -716,9 +716,9 @@ fn badge(r: &RefLabel) -> Span<'static> {
     Span::styled(text, style)
 }
 
-/// One commit as text. The first `gw` columns stay blank: the graph canvas is drawn over them.
-fn row_line(c: &Commit, gw: usize, w: usize) -> Line<'static> {
-    let mut spans = vec![Span::raw(" ".repeat(gw))];
+/// One commit as text: its slice of the graph (`gw` columns), then hash, badges and subject.
+fn row_line(c: &Commit, graph: &graph::GraphRow, gw: usize, w: usize) -> Line<'static> {
+    let mut spans = graphview::row_spans(graph, gw, c.is_head());
     let mut used = gw;
 
     spans.push(Span::styled(
@@ -807,29 +807,11 @@ fn draw_graph(st: &mut State, hits: &mut Hits, f: &mut Frame, area: Rect) {
         selected: Some(st.selected),
         highlight: theme::selected(),
     };
-    let commits = &st.commits;
+    let (commits, rows) = (&st.commits, &st.graph.rows);
     render_rows(f, hits, &spec, &mut st.graph_scroll, |row| {
-        (ListItem::new(row_line(&commits[row], gw, w)), Some(row))
+        let line = row_line(&commits[row], &rows[row], gw, w);
+        (ListItem::new(line), Some(row))
     });
-
-    // the graph is drawn over the blank left part of the rows
-    let offset = st.graph_scroll.offset;
-    let graph_area = Rect::new(inner.x, inner.y, gw as u16, inner.height);
-    graphview::render(f, graph_area, &st.graph, offset, |r| {
-        commits.get(r).is_some_and(|c| c.is_head())
-    });
-    // the canvas clears the background of its area: give the selected row its highlight back
-    let visible = st.graph_scroll.cap;
-    if st.selected >= offset && st.selected < offset + visible {
-        let row = Rect::new(
-            inner.x,
-            inner.y + (st.selected - offset) as u16,
-            gw as u16,
-            1,
-        );
-        f.buffer_mut()
-            .set_style(row, Style::new().bg(theme::SEL_BG));
-    }
 }
 
 fn detail_info(c: &Commit, d: &Detail, loading: bool) -> Vec<Line<'static>> {

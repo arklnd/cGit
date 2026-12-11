@@ -1,203 +1,141 @@
-//! Draws the commit graph with ratatui's `Canvas` in Braille dots (2×4 per terminal cell), so
-//! branches and merges are smooth curves instead of rows of `/` and `\` characters.
+//! Draws one commit row of the graph with rounded box-drawing characters:
+//! `●` commits, `○` merges, `◉` HEAD, `│` lanes and `╭ ╮ ╰ ╯ ─ ├ ┤ ┬ ┴ ┼` where lines bend,
+//! join or cross.
 //!
-//! One canvas unit is exactly one dot: the bounds are `[0, 2·cells − 1] × [0, 4·rows − 1]`, so
-//! lanes sit 4 dots (2 cells) apart and every commit row is 4 dots tall.
+//! Lanes sit two columns apart; the column between two lanes carries the horizontal runs. Every
+//! cell collects which of its four sides a line touches (a bit mask) and the mask picks the
+//! glyph, so bends, T-junctions and crossings all come out of one table.
 
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::style::Color;
-use ratatui::symbols::Marker;
-use ratatui::widgets::canvas::{Canvas, Context, Line, Points};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
 
-use crate::graph::{Graph, Seg};
+use crate::graph::{Graph, GraphRow};
 use crate::theme;
 
-/// Dots between the centres of two neighbouring lanes.
-const LANE_DOTS: usize = 4;
-/// Dots per commit row.
-const ROW_DOTS: usize = 4;
-/// How many straight pieces an S-shaped branch or merge curve is made of.
-const CURVE_STEPS: usize = 8;
+const UP: u8 = 1;
+const DOWN: u8 = 2;
+const LEFT: u8 = 4;
+const RIGHT: u8 = 8;
 
 /// Terminal columns needed to show every lane, plus one blank column before the text.
 pub fn width_for(graph: &Graph) -> usize {
     graph.lanes.max(1) * 2 + 1
 }
 
-fn color(index: usize) -> Color {
+fn palette(index: usize) -> Color {
     theme::GRAPH_COLORS[index % theme::GRAPH_COLORS.len()]
 }
 
-/// 3×3 dots: a solid disc for a commit, a ring for a merge.
-const DISC: [(usize, usize); 9] = [
-    (0, 0),
-    (1, 0),
-    (2, 0),
-    (0, 1),
-    (1, 1),
-    (2, 1),
-    (0, 2),
-    (1, 2),
-    (2, 2),
-];
-const RING: [(usize, usize); 8] = [
-    (0, 0),
-    (1, 0),
-    (2, 0),
-    (0, 1),
-    (2, 1),
-    (0, 2),
-    (1, 2),
-    (2, 2),
-];
-
-/// Draw rows `offset..` of `graph` into `area` (one row of the area per commit).
-/// `is_head(row)` marks the commit HEAD points at.
-pub fn render(
-    f: &mut Frame,
-    area: Rect,
-    graph: &Graph,
-    offset: usize,
-    is_head: impl Fn(usize) -> bool,
-) {
-    if area.width < 2 || area.height == 0 || graph.rows.is_empty() {
-        return;
+fn glyph(mask: u8) -> char {
+    match mask {
+        0 => ' ',
+        UP => '╵',
+        DOWN => '╷',
+        LEFT => '╴',
+        RIGHT => '╶',
+        m if m == UP | DOWN => '│',
+        m if m == LEFT | RIGHT => '─',
+        m if m == DOWN | RIGHT => '╭',
+        m if m == DOWN | LEFT => '╮',
+        m if m == UP | RIGHT => '╰',
+        m if m == UP | LEFT => '╯',
+        m if m == UP | DOWN | RIGHT => '├',
+        m if m == UP | DOWN | LEFT => '┤',
+        m if m == DOWN | LEFT | RIGHT => '┬',
+        m if m == UP | LEFT | RIGHT => '┴',
+        _ => '┼',
     }
-    let cap = area.height as usize;
-    let res_y = f64::from(area.height) * ROW_DOTS as f64;
-    let res_x = f64::from(area.width) * 2.0;
-
-    let canvas = Canvas::default()
-        .marker(Marker::Braille)
-        .x_bounds([0.0, res_x - 1.0])
-        .y_bounds([0.0, res_y - 1.0])
-        .paint(|ctx| paint(ctx, graph, offset, cap, res_y, &is_head));
-    f.render_widget(canvas, area);
 }
 
-fn paint(
-    ctx: &mut Context,
-    graph: &Graph,
-    offset: usize,
-    cap: usize,
-    res_y: f64,
-    is_head: &dyn Fn(usize) -> bool,
-) {
-    // dot row (counted from the top of the area) of the middle of a commit row
-    let centre = |row: isize| ((row - offset as isize) * ROW_DOTS as isize + 2) as f64;
-    // canvas y grows upwards
-    let world_y = |from_top: f64| res_y - 1.0 - from_top;
-    let lane_x = |lane: usize| (lane * LANE_DOTS + 1) as f64;
+#[derive(Clone, Copy, Default)]
+struct Cell {
+    mask: u8,
+    color: Option<usize>,
+    /// The commit's own node, which replaces whatever lines meet in that cell.
+    node: Option<char>,
+}
 
-    let total = graph.rows.len();
-    let last = (offset + cap + 1).min(total);
+/// The glyph and palette index of every cell of a row. `width` is the number of columns.
+pub fn row_cells(row: &GraphRow, width: usize, is_head: bool) -> Vec<(char, Option<usize>)> {
+    let mut cells = vec![Cell::default(); width];
+    let mut put = |col: usize, mask: u8, color: usize| {
+        if let Some(cell) = cells.get_mut(col) {
+            cell.mask |= mask;
+            // the first line to claim a cell keeps its colour (lanes that run straight through
+            // were added first, so a crossing keeps the colour of the lane that is crossed)
+            cell.color.get_or_insert(color);
+        }
+    };
+    let col = |lane: usize| lane * 2;
+    let node = col(row.lane);
 
-    // lines first, then the commit nodes on top of them
-    for r in offset.min(total)..last {
-        let row = &graph.rows[r];
-        let above = r.checked_sub(1).map(|p| &graph.rows[p]);
-        for seg in &row.above {
-            // a merge node is a ring: keep the lines out of its hole
-            let ends = Ends {
-                clip_top: above.is_some_and(|p| p.merge && p.lane == seg.from),
-                clip_bottom: row.merge && row.lane == seg.to,
-            };
-            band(
-                ctx,
-                seg,
-                ends,
-                centre(r as isize - 1),
-                centre(r as isize),
-                &lane_x,
-                &world_y,
-            );
-        }
-    }
-    // lines that run off the bottom because their commits are not loaded yet
-    if total > 0 && total - 1 < offset + cap {
-        let y = centre(total as isize - 1);
-        for &(lane, c) in &graph.tail {
-            let x = lane_x(lane);
-            ctx.draw(&Line::new(x, world_y(y), x, -4.0, color(c)));
-        }
+    for l in &row.pass {
+        put(col(l.lane), UP | DOWN, l.color);
     }
 
-    let visible_nodes = offset.min(total)..(offset + cap).min(total);
-    for (r, row) in graph
-        .rows
-        .iter()
-        .enumerate()
-        .take(visible_nodes.end)
-        .skip(visible_nodes.start)
-    {
-        let top = ((r - offset) * ROW_DOTS + 1) as f64;
-        let left = (row.lane * LANE_DOTS) as f64;
-        let shape: &[(usize, usize)] = if row.merge && !is_head(r) {
-            &RING
+    // horizontal run between the node and `target`, ending in a bend or junction there
+    let run = |target: usize, end_mask: u8, color: usize, put: &mut dyn FnMut(usize, u8, usize)| {
+        let (t, n) = (col(target), node);
+        let toward_node = if t > n { LEFT } else { RIGHT };
+        put(t, end_mask | toward_node, color);
+        for c in (t.min(n) + 1)..t.max(n) {
+            put(c, LEFT | RIGHT, color);
+        }
+    };
+    for m in &row.merges_in {
+        run(m.lane, UP, m.color, &mut put);
+    }
+    for o in &row.branches_out {
+        // a line that joins an open lane meets its vertical; a new one starts there
+        let end = if o.joins { 0 } else { DOWN };
+        run(o.lane, end, o.color, &mut put);
+    }
+
+    if let Some(cell) = cells.get_mut(node) {
+        cell.node = Some(if is_head {
+            '◉'
+        } else if row.merge {
+            '○'
         } else {
-            &DISC
-        };
-        let c = if is_head(r) {
-            Color::White
-        } else {
-            color(row.color)
-        };
-        let coords: Vec<(f64, f64)> = shape
-            .iter()
-            .map(|&(dx, dy)| (left + dx as f64, world_y(top + dy as f64)))
-            .collect();
-        ctx.draw(&Points {
-            coords: &coords,
-            color: c,
+            '●'
         });
+        cell.color = Some(row.color);
     }
+
+    cells
+        .iter()
+        .map(|c| (c.node.unwrap_or_else(|| glyph(c.mask)), c.color))
+        .collect()
 }
 
-/// Which ends of a segment attach to a hollow (merge) node.
-#[derive(Clone, Copy)]
-struct Ends {
-    clip_top: bool,
-    clip_bottom: bool,
-}
-
-/// One segment of the band between two commit rows: straight when it stays in its lane,
-/// otherwise a smooth S-curve. Ends that attach to a ring stop at the ring's edge.
-fn band(
-    ctx: &mut Context,
-    seg: &Seg,
-    ends: Ends,
-    y_top: f64,
-    y_bottom: f64,
-    lane_x: &dyn Fn(usize) -> f64,
-    world_y: &dyn Fn(f64) -> f64,
-) {
-    let c = color(seg.color);
-    let (x1, x2) = (lane_x(seg.from), lane_x(seg.to));
-    if seg.from == seg.to {
-        let ya = y_top + if ends.clip_top { 2.0 } else { 0.0 };
-        let yb = y_bottom - if ends.clip_bottom { 2.0 } else { 0.0 };
-        if yb >= ya {
-            ctx.draw(&Line::new(x1, world_y(ya), x1, world_y(yb), c));
+/// The row as styled spans (neighbouring cells of one colour share a span).
+pub fn row_spans(row: &GraphRow, width: usize, is_head: bool) -> Vec<Span<'static>> {
+    let cells = row_cells(row, width, is_head);
+    let node = row.lane * 2;
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut text = String::new();
+    let mut style: Option<Style> = None;
+    for (i, (ch, color)) in cells.into_iter().enumerate() {
+        let mut s = match color {
+            Some(c) if ch != ' ' => Style::new().fg(palette(c)),
+            _ => Style::new(),
+        };
+        if i == node && is_head {
+            s = Style::new().fg(Color::White).add_modifier(Modifier::BOLD);
         }
-        return;
-    }
-    let smooth = |t: f64| t * t * (3.0 - 2.0 * t);
-    let point = |t: f64| (x1 + (x2 - x1) * smooth(t), y_top + (y_bottom - y_top) * t);
-    // is a point inside the 3x3 box of the node at (cx, cy)?
-    let in_box =
-        |(x, y): (f64, f64), cx: f64, cy: f64| (x - cx).abs() <= 1.0 && (y - cy).abs() <= 1.0;
-    for k in 0..CURVE_STEPS {
-        let (a, b) = (
-            point(k as f64 / CURVE_STEPS as f64),
-            point((k + 1) as f64 / CURVE_STEPS as f64),
-        );
-        if (ends.clip_top && in_box(a, x1, y_top)) || (ends.clip_bottom && in_box(b, x2, y_bottom))
-        {
-            continue;
+        if style.is_some_and(|prev| prev != s) {
+            spans.push(Span::styled(
+                std::mem::take(&mut text),
+                style.unwrap_or_default(),
+            ));
         }
-        ctx.draw(&Line::new(a.0, world_y(a.1), b.0, world_y(b.1), c));
+        style = Some(s);
+        text.push(ch);
     }
+    if !text.is_empty() {
+        spans.push(Span::styled(text, style.unwrap_or_default()));
+    }
+    spans
 }
 
 #[cfg(test)]
@@ -205,9 +143,6 @@ mod tests {
     use super::*;
     use crate::git::Commit;
     use crate::graph::layout;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use ratatui::buffer::Buffer;
 
     fn commit(hash: &str, parents: &[&str]) -> Commit {
         Commit {
@@ -222,163 +157,161 @@ mod tests {
         }
     }
 
-    fn draw(graph: &Graph, w: u16, h: u16, offset: usize, head: usize) -> Buffer {
-        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| render(f, f.area(), graph, offset, |r| r == head))
-            .unwrap();
-        term.backend().buffer().clone()
-    }
-
-    fn text(buf: &Buffer) -> Vec<String> {
-        (0..buf.area.height)
-            .map(|y| {
-                (0..buf.area.width)
-                    .map(|x| buf[(x, y)].symbol().to_string())
-                    .collect()
+    fn picture(commits: &[Commit]) -> Vec<String> {
+        let g = layout(commits);
+        let w = width_for(&g);
+        g.rows
+            .iter()
+            .map(|r| {
+                row_cells(r, w, false)
+                    .into_iter()
+                    .map(|(c, _)| c)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
             })
             .collect()
     }
 
-    fn is_braille(s: &str) -> bool {
-        s.chars()
-            .next()
-            .is_some_and(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+    #[test]
+    fn a_straight_history_is_a_column_of_dots() {
+        let p = picture(&[commit("c", &["b"]), commit("b", &["a"]), commit("a", &[])]);
+        assert_eq!(p, vec!["●", "●", "●"]);
     }
 
-    fn merge_graph() -> Graph {
-        layout(&[
+    #[test]
+    fn a_merge_and_its_side_branch() {
+        let p = picture(&[
             commit("m", &["a1", "b1"]),
             commit("a1", &["base"]),
             commit("b1", &["base"]),
             commit("base", &[]),
-        ])
+        ]);
+        assert_eq!(p, vec!["○─╮", "● │", "│ ●", "●─╯"]);
+    }
+
+    #[test]
+    fn a_new_branch_can_leave_to_the_left_of_the_node() {
+        // lane 0 closes at X, then Y (on lane 1) forks: the free lane 0 is reused on its left
+        let p = picture(&[
+            commit("x0", &["X"]),
+            commit("y0", &["Y"]),
+            commit("X", &[]),
+            commit("Y", &["P", "Q"]),
+            commit("Q", &[]),
+            commit("P", &[]),
+        ]);
+        assert_eq!(p[2], "● │", "{p:?}");
+        assert_eq!(p[3], "╭─○", "{p:?}");
+    }
+
+    #[test]
+    fn an_octopus_merge_fans_out_with_a_junction() {
+        let p = picture(&[
+            commit("o", &["p1", "p2", "p3"]),
+            commit("p1", &["r"]),
+            commit("p2", &["r"]),
+            commit("p3", &["r"]),
+            commit("r", &[]),
+        ]);
+        assert_eq!(p[0], "○─┬─╮");
+        assert_eq!(p[1], "● │ │");
+        assert_eq!(p[2], "│ ● │");
+        assert_eq!(p[3], "│ │ ●");
+        assert_eq!(p[4], "●─┴─╯");
+    }
+
+    #[test]
+    fn a_line_crossing_an_open_lane_is_drawn_as_a_cross() {
+        // lanes 0 and 2 both wait for X while lane 1 waits for Y: merging lane 2 into lane 0
+        // has to cross lane 1
+        let p = picture(&[
+            commit("a", &["X"]),
+            commit("b", &["Y"]),
+            commit("c", &["X"]),
+            commit("X", &["R"]),
+            commit("Y", &["R"]),
+            commit("R", &[]),
+        ]);
+        assert_eq!(p[3], "●─┼─╯", "{p:?}");
+    }
+
+    #[test]
+    fn a_line_that_joins_an_open_lane_ends_in_a_t_junction() {
+        let p = picture(&[
+            commit("x", &["p"]),
+            commit("m", &["q", "p"]),
+            commit("q", &[]),
+            commit("p", &[]),
+        ]);
+        // m sits on lane 1; its second parent `p` is already waited for by lane 0
+        assert_eq!(p[1], "├─○", "{p:?}");
+    }
+
+    #[test]
+    fn the_head_node_is_distinct_and_white() {
+        let g = layout(&[commit("c", &["b"]), commit("b", &[])]);
+        let cells = row_cells(&g.rows[0], 3, true);
+        assert_eq!(cells[0].0, '◉');
+        let spans = row_spans(&g.rows[0], 3, true);
+        assert_eq!(spans[0].style.fg, Some(Color::White));
+        assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn nodes_and_lines_take_their_lane_colour() {
+        let g = layout(&[
+            commit("m", &["a1", "b1"]),
+            commit("a1", &["base"]),
+            commit("b1", &["base"]),
+            commit("base", &[]),
+        ]);
+        // row 0: the merge node has lane 0's colour, the line it opens has lane 1's
+        let cells = row_cells(&g.rows[0], 5, false);
+        assert_eq!(cells[0].1, Some(g.rows[0].color));
+        assert_eq!(cells[1].1, Some(1));
+        assert_eq!(cells[2].1, Some(1));
+        // row 2: lane 0 runs past the side branch's node
+        let cells = row_cells(&g.rows[2], 5, false);
+        assert_eq!(cells[0].1, Some(0));
+        assert_eq!(cells[2].1, Some(g.rows[2].color));
+        // spans group equal colours and cover the whole width
+        let spans = row_spans(&g.rows[0], 5, false);
+        let text: String = spans.iter().map(|s| s.content.to_string()).collect();
+        assert_eq!(text.chars().count(), 5);
+        assert!(spans.len() >= 2);
+    }
+
+    #[test]
+    fn rows_are_clipped_to_the_available_width() {
+        let g = layout(&[
+            commit("o", &["p1", "p2", "p3"]),
+            commit("p1", &[]),
+            commit("p2", &[]),
+            commit("p3", &[]),
+        ]);
+        for w in 0..8 {
+            for row in &g.rows {
+                let cells = row_cells(row, w, false);
+                assert_eq!(cells.len(), w);
+            }
+        }
+        // a node in a lane that does not fit is simply not drawn
+        let cells = row_cells(&g.rows[3], 2, false);
+        assert!(cells.iter().all(|(c, _)| *c != '●'));
     }
 
     #[test]
     fn width_follows_the_number_of_lanes() {
         assert_eq!(width_for(&Graph::default()), 3);
-        assert_eq!(width_for(&merge_graph()), 5);
+        let g = layout(&[commit("a", &["b", "c"]), commit("b", &[]), commit("c", &[])]);
+        assert_eq!(width_for(&g), 5);
     }
 
     #[test]
-    fn every_commit_row_has_a_node_in_its_lane() {
-        let g = merge_graph();
-        let buf = draw(&g, 5, 4, 0, 0);
-        for (r, row) in g.rows.iter().enumerate() {
-            let cells = [row.lane * 2, row.lane * 2 + 1];
-            assert!(
-                cells
-                    .iter()
-                    .any(|&x| is_braille(buf[(x as u16, r as u16)].symbol())),
-                "row {r} has no node in lane {}:\n{}",
-                row.lane,
-                text(&buf).join("\n")
-            );
-        }
-    }
-
-    #[test]
-    fn a_straight_history_is_one_unbroken_column() {
-        let g = layout(&[commit("c", &["b"]), commit("b", &["a"]), commit("a", &[])]);
-        let buf = draw(&g, 3, 3, 0, 99);
-        for y in 0..3 {
-            assert!(
-                is_braille(buf[(0, y)].symbol()) || is_braille(buf[(1, y)].symbol()),
-                "{:?}",
-                text(&buf)
-            );
-            assert_eq!(buf[(2, y)].symbol(), " ", "the spare column stays empty");
-        }
-    }
-
-    #[test]
-    fn nodes_use_the_lane_colour_and_head_is_white() {
-        let g = merge_graph();
-        let buf = draw(&g, 5, 4, 0, 1);
-        let fg = |x: u16, y: u16| buf[(x, y)].fg;
-        assert_eq!(
-            fg(0, 1),
-            Color::White,
-            "HEAD is the second row (lane 0) here"
-        );
-        let side = &g.rows[2];
-        assert_eq!(fg(side.lane as u16 * 2, 2), color(side.color));
-        assert_ne!(
-            fg(0, 1),
-            fg(0, 0),
-            "the head node differs from its neighbours"
-        );
-    }
-
-    #[test]
-    fn merge_commits_are_hollow_and_normal_commits_solid() {
-        let g = merge_graph();
-        let buf = draw(&g, 5, 4, 0, 99);
-        let dots = |y: u16| -> u32 {
-            (0..2)
-                .map(|x| {
-                    buf[(x, y)]
-                        .symbol()
-                        .chars()
-                        .next()
-                        .map_or(0, |c| (c as u32 - 0x2800).count_ones())
-                })
-                .sum()
-        };
-        // rows 0 (merge) and 1 (regular) both sit in lane 0
-        assert_eq!(
-            dots(0),
-            8,
-            "a ring is 3x3 without its centre, and no line fills the hole"
-        );
-        assert!(
-            dots(1) >= 9,
-            "a regular commit is a solid 3x3 disc (plus the lines around it)"
-        );
-    }
-
-    #[test]
-    fn scrolling_shows_the_matching_part_of_the_graph() {
-        let g = merge_graph();
-        let top = draw(&g, 5, 2, 0, 99);
-        let scrolled = draw(&g, 5, 2, 2, 99);
-        // row 2 (the side branch, lane 1) is now the first row; row 3 (base, lane 0) the second
-        assert!(is_braille(scrolled[(2, 0)].symbol()) || is_braille(scrolled[(3, 0)].symbol()));
-        assert!(is_braille(scrolled[(0, 1)].symbol()) || is_braille(scrolled[(1, 1)].symbol()));
-        assert_ne!(text(&top), text(&scrolled));
-    }
-
-    #[test]
-    fn open_lanes_run_off_the_bottom() {
-        let g = layout(&[commit("a", &["unloaded"])]);
-        let buf = draw(&g, 3, 4, 0, 99);
-        for y in 1..4 {
-            assert!(
-                is_braille(buf[(0, y)].symbol()) || is_braille(buf[(1, y)].symbol()),
-                "row {y}"
-            );
-        }
-    }
-
-    #[test]
-    fn tiny_or_empty_areas_do_not_panic() {
-        let g = merge_graph();
-        for (w, h) in [(0, 0), (1, 1), (2, 1), (3, 0), (40, 1)] {
-            let mut term = Terminal::new(TestBackend::new(40, 10)).unwrap();
-            term.draw(|f| render(f, Rect::new(0, 0, w, h), &g, 0, |_| false))
-                .unwrap();
-        }
-        let mut term = Terminal::new(TestBackend::new(10, 5)).unwrap();
-        term.draw(|f| render(f, f.area(), &Graph::default(), 0, |_| false))
-            .unwrap();
-        term.draw(|f| render(f, f.area(), &g, 999, |_| false))
-            .unwrap();
-    }
-
-    #[test]
-    #[ignore = "prints the graph for eyeballing: cargo test dump_graph -- --ignored --nocapture"]
+    #[ignore = "prints the graph: cargo test dump_graph -- --ignored --nocapture"]
     fn dump_graph() {
-        let g = layout(&[
+        let commits = [
             commit("m2", &["x2", "f2"]),
             commit("x2", &["x1"]),
             commit("f2", &["f1"]),
@@ -392,51 +325,7 @@ mod tests {
             commit("b", &["x0"]),
             commit("c", &["x0"]),
             commit("x0", &[]),
-        ]);
-        let buf = draw(&g, width_for(&g) as u16, 13, 0, 0);
-        println!("{}", text(&buf).join("\n"));
-    }
-
-    /// Expand braille cells into their dots (`#` on, `.` off) to inspect the shapes.
-    #[allow(clippy::needless_range_loop)]
-    fn dot_matrix(buf: &Buffer) -> String {
-        // braille bit layout: (col, row) -> bit
-        const BITS: [[u32; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
-        let mut out = String::new();
-        for y in 0..buf.area.height {
-            for dy in 0..4 {
-                for x in 0..buf.area.width {
-                    let bits = buf[(x, y)].symbol().chars().next().map_or(0, |c| {
-                        if ('\u{2800}'..='\u{28FF}').contains(&c) {
-                            c as u32 - 0x2800
-                        } else {
-                            0
-                        }
-                    });
-                    for dx in 0..2 {
-                        out.push(if bits & BITS[dx][dy] != 0 { '#' } else { '.' });
-                    }
-                }
-                out.push('\n');
-            }
-        }
-        out
-    }
-
-    #[test]
-    #[ignore = "prints the dots: cargo test dump_dots -- --ignored --nocapture"]
-    fn dump_dots() {
-        let g = layout(&[
-            commit("m", &["a1", "b1"]),
-            commit("a1", &["base"]),
-            commit("b1", &["base"]),
-            commit("o", &["x", "y", "z"]),
-            commit("x", &["r"]),
-            commit("y", &["r"]),
-            commit("z", &["r"]),
-            commit("r", &[]),
-        ]);
-        let buf = draw(&g, width_for(&g) as u16, 8, 0, 1);
-        println!("{}", dot_matrix(&buf));
+        ];
+        println!("{}", picture(&commits).join("\n"));
     }
 }

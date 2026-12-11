@@ -17,7 +17,7 @@ Requires `git` on your `PATH`. Press `?` inside the app for the key reference.
 | Tab | What it does |
 |---|---|
 | **1 Changes** | Staged / unstaged / conflicted files with a live diff. Stage or unstage files, **single hunks, or everything at once**; discard, stash, commit (with amend), open a file in `$VISUAL`/`$EDITOR`. Refreshes by itself when files change on disk. |
-| **2 History** | Commit graph drawn on a Canvas in Braille dots: smooth curves for branches and merges, one row per commit, solid dots for commits, rings for merges, a white dot for HEAD, one color per branch, plus branch/tag/remote badges. Commit details, per-file diffs with `+/−` counts, zoom mode, search, all-branches vs current-branch scope, older commits are paged in on demand, and details load in the background so scrolling stays smooth. Checkout, branch here, tag, cherry-pick, revert, reset (soft/mixed/hard), copy hash. |
+| **2 History** | Commit graph drawn with rounded box characters (`●` commit, `○` merge, `◉` HEAD, `│ ╭ ╮ ╰ ╯ ├ ┤ ┬ ┴ ┼ ─` for lanes, forks, merges and crossings), one row per commit, one color per branch, plus branch/tag/remote badges. Commit details, per-file diffs with `+/−` counts, zoom mode, search, all-branches vs current-branch scope, older commits are paged in on demand, and details load in the background so scrolling stays smooth. Checkout, branch here, tag, cherry-pick, revert, reset (soft/mixed/hard), copy hash. |
 | **3 Branches** | Local, remote and tag lists with ahead/behind, what is unique to each side, switch, create, rename, delete (local, remote, tag), merge (ff / no-ff / squash), rebase. |
 | **4 Stashes** | List, preview the diff, new stash (includes untracked files), apply, pop, drop, branch from stash. |
 | **6 Settings** | **Git identity**: view and edit `user.name` / `user.email` for *this repository* and *globally*, see which one wins, remove a value. **Diff options**: unified or **side-by-side** layout, **fold unchanged areas or show the whole file**, ignore whitespace, context lines, tab width (all global: they apply to every diff in every tab). **Interface**: turn mouse support on or off. **Remotes**: list, add, change URL, rename, remove, and fetch a single remote. |
@@ -88,15 +88,16 @@ identity settings and keeps your commit message for when you are back.
 
 ## Design notes
 
-* **The commit graph is computed, not scraped.** `git log --graph` prints ASCII art, which can
-  only be mapped to characters like `╱` and `╲` (jagged, with extra connector rows). cGit asks
-  git for the commits in topological order and lays out the lanes itself (`src/graph.rs`: each
-  open branch is a lane waiting for its next commit; merges bend into their node, extra parents
-  open or join lanes). `src/graphview.rs` then paints it with ratatui's `Canvas` using Braille
-  markers, where one canvas unit is one dot (2×4 per cell), so lines and S-curves are
-  sub-cell smooth and the lines stop at a merge ring's edge to keep it hollow. The layout is
-  tested by checking that every parent edge is connected across hundreds of random histories.
-
+* **The commit graph is computed, not scraped.** `git log --graph` prints ASCII art that can
+  only be mapped character by character (jagged `╱╲`, plus extra connector rows). cGit asks git
+  for the commits in topological order and lays out the lanes itself (`src/graph.rs`: each open
+  branch is a lane waiting for its next commit; merges bend into their node; extra parents
+  open or join lanes). For every row the layout says which lanes run through, which end in the
+  node and which new lines leave it, so every bend happens inside the commit's own row.
+  `src/graphview.rs` turns that into rounded box characters: each cell records which of its
+  four sides a line touches and a small table picks the glyph, so corners, T-junctions and
+  crossings all come from one rule. The layout is tested by checking that every parent edge is
+  connected across hundreds of random histories, and the glyphs by exact pictures.
 * **Long operations show what they are doing.** Switching branches, merging, rebasing,
   stashing, committing and the rest run on a worker thread, together with the refresh that
   follows. The header and status bar show a spinner, the current step (`Switching to
@@ -151,7 +152,7 @@ identity settings and keeps your commit message for when you are back.
 ## Layout
 
 ```
-src/graph.rs   commit-graph lane layout; src/graphview.rs paints it on a Canvas
+src/graph.rs   commit-graph lane layout; src/graphview.rs draws it with box characters
 src/git/       git wrapper + parsers (status, log graph, branches, diff, conflict markers, config)
 src/settings.rs  cGit's own display options and their file format
 src/views/     one module per tab: state, key handling, drawing

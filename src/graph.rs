@@ -5,19 +5,27 @@
 //! lane waiting for it, its first parent continues in that lane, and further parents either
 //! join a lane that already waits for them or open a new one.
 //!
-//! The result is purely geometric: for every row the lane of its node and the line segments in
-//! the band *above* it, so a renderer can draw smooth curves without knowing anything about git.
+//! The result is purely geometric and describes every row on its own: which lanes run straight
+//! through it, which end in its node, and which new lines leave it. A renderer built on box
+//! characters can then draw every bend inside the commit's own row.
 
 use crate::git::Commit;
 
-/// A line between two lanes across the band above a row: lane `from` at the row above to lane
-/// `to` at this row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Seg {
-    pub from: usize,
-    pub to: usize,
+pub struct LaneRef {
+    pub lane: usize,
     /// Index into the palette (the renderer takes it modulo the palette size).
     pub color: usize,
+}
+
+/// A line leaving a node towards a parent that sits further down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Out {
+    pub lane: usize,
+    pub color: usize,
+    /// The lane was already open (another child waits for the same parent), so this line just
+    /// joins it instead of starting a new one.
+    pub joins: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -25,9 +33,13 @@ pub struct GraphRow {
     /// Lane of the commit's node.
     pub lane: usize,
     pub color: usize,
-    /// Segments in the band between the previous row and this one.
-    pub above: Vec<Seg>,
     pub merge: bool,
+    /// Other lanes running straight through this row.
+    pub pass: Vec<LaneRef>,
+    /// Lanes that end at this node by bending into it from above.
+    pub merges_in: Vec<LaneRef>,
+    /// Lines to further parents, leaving the node sideways and turning down.
+    pub branches_out: Vec<Out>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -35,8 +47,6 @@ pub struct Graph {
     pub rows: Vec<GraphRow>,
     /// How many lanes are needed in total.
     pub lanes: usize,
-    /// Lanes still open below the last row (their commits were not loaded), with their colors.
-    pub tail: Vec<(usize, usize)>,
 }
 
 struct Lane {
@@ -63,9 +73,6 @@ pub fn layout(commits: &[Commit]) -> Graph {
         next_color - 1
     };
     let mut rows = Vec::with_capacity(commits.len());
-    // edges leaving the previous node (to extra parents) and the lanes it opened
-    let mut carry: Vec<Seg> = Vec::new();
-    let mut born: Vec<usize> = Vec::new();
 
     for c in commits {
         let hits: Vec<usize> = lanes
@@ -79,27 +86,25 @@ pub fn layout(commits: &[Commit]) -> Graph {
             None => (take_free(&mut lanes), fresh_color()),
         };
 
-        // the band above: open lanes pass straight through, lanes waiting for this commit bend
-        // into its node, and the previous node's edges to its extra parents arrive
-        let mut above: Vec<Seg> = std::mem::take(&mut carry);
-        for seg in &mut above {
-            if hits.contains(&seg.to) {
-                seg.to = lane;
-            }
-        }
-        for (l, slot) in lanes.iter().enumerate() {
-            let Some(slot) = slot else { continue };
-            if born.contains(&l) {
-                continue; // started by the diagonal above
-            }
-            let to = if hits.contains(&l) { lane } else { l };
-            above.push(Seg {
-                from: l,
-                to,
-                color: slot.color,
-            });
-        }
-        born.clear();
+        let pass: Vec<LaneRef> = lanes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !hits.contains(i))
+            .filter_map(|(i, l)| {
+                l.as_ref().map(|l| LaneRef {
+                    lane: i,
+                    color: l.color,
+                })
+            })
+            .collect();
+        let merges_in: Vec<LaneRef> = hits
+            .iter()
+            .filter(|&&l| l != lane)
+            .map(|&l| LaneRef {
+                lane: l,
+                color: lanes[l].as_ref().map(|x| x.color).unwrap_or(0),
+            })
+            .collect();
 
         for &l in &hits {
             lanes[l] = None;
@@ -111,19 +116,18 @@ pub fn layout(commits: &[Commit]) -> Graph {
                 color,
             });
         }
+
+        let mut branches_out = Vec::new();
         for p in parents {
             let existing = lanes
                 .iter()
                 .position(|l| l.as_ref().is_some_and(|l| &l.expect == p));
             match existing {
-                Some(m) => {
-                    let color = lanes[m].as_ref().map(|l| l.color).unwrap_or(0);
-                    carry.push(Seg {
-                        from: lane,
-                        to: m,
-                        color,
-                    });
-                }
+                Some(m) => branches_out.push(Out {
+                    lane: m,
+                    color: lanes[m].as_ref().map(|l| l.color).unwrap_or(0),
+                    joins: true,
+                }),
                 None => {
                     let t = take_free(&mut lanes);
                     let color = fresh_color();
@@ -131,11 +135,10 @@ pub fn layout(commits: &[Commit]) -> Graph {
                         expect: p.clone(),
                         color,
                     });
-                    born.push(t);
-                    carry.push(Seg {
-                        from: lane,
-                        to: t,
+                    branches_out.push(Out {
+                        lane: t,
                         color,
+                        joins: false,
                     });
                 }
             }
@@ -144,20 +147,16 @@ pub fn layout(commits: &[Commit]) -> Graph {
         rows.push(GraphRow {
             lane,
             color,
-            above,
             merge: c.parents.len() > 1,
+            pass,
+            merges_in,
+            branches_out,
         });
     }
 
-    let tail = lanes
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| l.as_ref().map(|l| (i, l.color)))
-        .collect();
     Graph {
         rows,
         lanes: lanes.len(),
-        tail,
     }
 }
 
@@ -178,48 +177,44 @@ mod tests {
         }
     }
 
-    /// Is there an unbroken path of segments from the node at `from` to the node at `to`?
-    fn connected(g: &Graph, from: usize, to: usize) -> bool {
-        let mut reach = vec![g.rows[from].lane];
-        for row in &g.rows[from + 1..=to] {
-            let mut next: Vec<usize> = Vec::new();
-            for s in &row.above {
-                if reach.contains(&s.from) && !next.contains(&s.to) {
-                    next.push(s.to);
-                }
-            }
-            if next.is_empty() {
+    /// Follow the line from commit `i` to its parent `p` (at row `j`): the lane must run
+    /// through every row in between and end at (or bend into) the parent's node.
+    fn edge_is_connected(g: &Graph, c: &Commit, i: usize, p: &str, commits: &[Commit]) -> bool {
+        let Some(j) = commits.iter().position(|x| x.hash == p) else {
+            return true; // the parent was not loaded
+        };
+        let index = c.parents.iter().position(|x| x == p).unwrap();
+        let start = if index == 0 {
+            g.rows[i].lane
+        } else {
+            g.rows[i].branches_out[index - 1].lane
+        };
+        for row in &g.rows[i + 1..j] {
+            if !row.pass.iter().any(|l| l.lane == start) {
                 return false;
             }
-            reach = next;
         }
-        reach.contains(&g.rows[to].lane)
+        let end = &g.rows[j];
+        end.lane == start || end.merges_in.iter().any(|l| l.lane == start)
     }
 
     #[test]
     fn a_straight_history_uses_one_lane() {
         let g = layout(&[commit("c", &["b"]), commit("b", &["a"]), commit("a", &[])]);
         assert_eq!(g.lanes, 1);
-        assert!(g.rows.iter().all(|r| r.lane == 0));
-        assert!(g.rows[0].above.is_empty());
-        assert_eq!(
-            g.rows[1].above,
-            vec![Seg {
-                from: 0,
-                to: 0,
-                color: 0
-            }]
+        assert!(g.rows.iter().all(|r| r.lane == 0 && r.pass.is_empty()));
+        assert!(
+            g.rows
+                .iter()
+                .all(|r| r.merges_in.is_empty() && r.branches_out.is_empty())
         );
-        assert!(g.tail.is_empty());
         assert!(g.rows.iter().all(|r| r.color == 0), "one branch, one color");
     }
 
     #[test]
     fn a_merge_opens_a_lane_and_closes_it_again() {
         //  m (merge of a1 and b1)
-        //  |\
         //  a1 b1
-        //  |/
         //  base
         let g = layout(&[
             commit("m", &["a1", "b1"]),
@@ -228,23 +223,29 @@ mod tests {
             commit("base", &[]),
         ]);
         assert_eq!(g.lanes, 2);
-        assert_eq!(g.rows[0].lane, 0);
         assert!(g.rows[0].merge);
-        assert_eq!((g.rows[1].lane, g.rows[2].lane), (0, 1));
-        // the merge's second parent starts as a diagonal from lane 0 to lane 1
-        assert!(g.rows[1].above.contains(&Seg {
-            from: 0,
-            to: 1,
-            color: 1
-        }));
-        // both lanes bend into `base` on lane 0
-        assert_eq!(g.rows[3].lane, 0);
-        let into_base: Vec<_> = g.rows[3].above.iter().map(|s| (s.from, s.to)).collect();
-        assert!(
-            into_base.contains(&(0, 0)) && into_base.contains(&(1, 0)),
-            "{into_base:?}"
+        assert_eq!(
+            g.rows[0].branches_out,
+            vec![Out {
+                lane: 1,
+                color: 1,
+                joins: false
+            }]
         );
-        assert!(g.tail.is_empty(), "everything closed");
+        assert_eq!((g.rows[1].lane, g.rows[2].lane), (0, 1));
+        assert_eq!(
+            g.rows[1].pass,
+            vec![LaneRef { lane: 1, color: 1 }],
+            "lane 1 runs past a1"
+        );
+        assert_eq!(
+            g.rows[2].pass,
+            vec![LaneRef { lane: 0, color: 0 }],
+            "lane 0 runs past b1"
+        );
+        assert_eq!(g.rows[3].lane, 0);
+        assert_eq!(g.rows[3].merges_in, vec![LaneRef { lane: 1, color: 1 }]);
+        assert!(g.rows[3].pass.is_empty());
         assert_ne!(
             g.rows[0].color, g.rows[2].color,
             "the side branch has its own color"
@@ -252,16 +253,15 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_tip_without_children_opens_its_own_lane() {
-        // two tips (x and y) that share a parent
+    fn two_tips_sharing_a_parent_use_two_lanes() {
         let g = layout(&[
             commit("x", &["base"]),
             commit("y", &["base"]),
             commit("base", &[]),
         ]);
         assert_eq!(g.lanes, 2);
-        assert_eq!((g.rows[0].lane, g.rows[1].lane), (0, 1));
-        assert_eq!(g.rows[2].lane, 0);
+        assert_eq!((g.rows[0].lane, g.rows[1].lane, g.rows[2].lane), (0, 1, 0));
+        assert_eq!(g.rows[2].merges_in.len(), 1);
     }
 
     #[test]
@@ -291,46 +291,47 @@ mod tests {
             commit("r", &[]),
         ]);
         assert_eq!(g.lanes, 3);
-        let fan: Vec<_> = g.rows[1]
-            .above
-            .iter()
-            .filter(|s| s.from == 0 && s.to != 0)
-            .map(|s| s.to)
-            .collect();
-        assert_eq!(fan, vec![1, 2]);
-        for p in 1..=3 {
-            assert!(connected(&g, 0, p), "parent p{p}");
-        }
+        let lanes: Vec<_> = g.rows[0].branches_out.iter().map(|o| o.lane).collect();
+        assert_eq!(lanes, vec![1, 2]);
+        assert!(g.rows[0].branches_out.iter().all(|o| !o.joins));
+        assert_eq!(g.rows[4].merges_in.len(), 2);
     }
 
     #[test]
-    fn a_parent_that_is_already_waited_for_gets_a_diagonal_not_a_new_lane() {
-        // m merges a and b, but `a` is also the parent of b's commit chain
+    fn a_parent_that_is_already_waited_for_just_joins_that_lane() {
+        // m merges b and a, and b's own parent is a as well
         let g = layout(&[
             commit("m", &["b", "a"]),
             commit("b", &["a"]),
             commit("a", &[]),
         ]);
         assert_eq!(g.lanes, 2);
-        assert!(connected(&g, 0, 1));
-        assert!(connected(&g, 0, 2));
-        assert!(connected(&g, 1, 2));
+        assert_eq!(g.rows[0].branches_out.len(), 1);
+        assert!(
+            !g.rows[0].branches_out[0].joins,
+            "a new lane for `a` is opened first"
+        );
+        // b's first parent is `a`, which lane 1 already waits for: two lanes now wait for it
+        assert_eq!(g.rows[2].merges_in.len(), 1);
     }
 
     #[test]
-    fn lanes_whose_parents_were_not_loaded_stay_open_below() {
+    fn a_second_edge_to_an_open_lane_is_marked_as_joining() {
         let g = layout(&[
-            commit("a", &["not-loaded-1"]),
-            commit("b", &["not-loaded-2"]),
+            commit("x", &["p"]),
+            commit("m", &["q", "p"]),
+            commit("q", &[]),
+            commit("p", &[]),
         ]);
-        assert_eq!(g.lanes, 2);
-        assert_eq!(g.tail.len(), 2, "both lines run off the bottom");
+        // lane 0 already waits for `p` (from x), so m's edge to `p` joins it
+        assert!(g.rows[1].branches_out[0].joins);
+        assert_eq!(g.rows[1].branches_out[0].lane, 0);
     }
 
     #[test]
     fn empty_input_gives_an_empty_graph() {
         let g = layout(&[]);
-        assert!(g.rows.is_empty() && g.lanes == 0 && g.tail.is_empty());
+        assert!(g.rows.is_empty() && g.lanes == 0);
     }
 
     /// Small deterministic generator so the test needs no extra crate.
@@ -353,17 +354,15 @@ mod tests {
             let commits: Vec<Commit> = (0..n)
                 .map(|i| {
                     let window = 2 + rng.next(14) as usize;
-                    let pick = |rng: &mut Lcg| i + 1 + rng.next(window as u64) as usize;
-                    let kind = rng.next(100);
-                    let mut parents: Vec<String> = Vec::new();
-                    let count = match kind {
+                    let count = match rng.next(100) {
                         0..=2 => 0,
                         3..=17 => 2,
                         18..=19 => 3,
                         _ => 1,
                     };
+                    let mut parents: Vec<String> = Vec::new();
                     for _ in 0..count {
-                        let p = format!("c{}", pick(&mut rng));
+                        let p = format!("c{}", i + 1 + rng.next(window as u64) as usize);
                         if !parents.contains(&p) {
                             parents.push(p);
                         }
@@ -378,26 +377,27 @@ mod tests {
             let g = layout(&commits);
             assert_eq!(g.rows.len(), n);
             for (i, c) in commits.iter().enumerate() {
+                assert_eq!(
+                    g.rows[i].branches_out.len(),
+                    c.parents.len().saturating_sub(1)
+                );
                 for p in &c.parents {
-                    let Some(j) = commits.iter().position(|x| &x.hash == p) else {
-                        continue;
-                    };
-                    assert!(j > i, "generator keeps parents after children");
                     assert!(
-                        connected(&g, i, j),
+                        edge_is_connected(&g, c, i, p, &commits),
                         "seed {seed}: edge {} -> {p} is broken",
                         c.hash
                     );
                 }
             }
-            // no row asks for a lane outside the total
-            assert!(g.rows.iter().all(|r| r.lane < g.lanes));
-            assert!(
-                g.rows
-                    .iter()
-                    .flat_map(|r| &r.above)
-                    .all(|s| s.from < g.lanes && s.to < g.lanes)
-            );
+            for row in &g.rows {
+                assert!(row.lane < g.lanes);
+                assert!(
+                    row.pass
+                        .iter()
+                        .all(|l| l.lane < g.lanes && l.lane != row.lane)
+                );
+                assert!(row.merges_in.iter().all(|l| l.lane != row.lane));
+            }
         }
     }
 }

@@ -10,6 +10,7 @@ use crate::app::App;
 use crate::git::{Branch, BranchKind};
 use crate::hits::Pane;
 use crate::listview::{RowList, Scroll, render_rows};
+use crate::panes::{self, Divider};
 use crate::popup::{ConfirmPopup, InputPopup, MenuPopup, Popup};
 use crate::theme;
 use crate::util::{fuzzy_match, truncate, width};
@@ -316,7 +317,9 @@ fn delete(app: &mut App, b: &Branch) {
 // ------------------------------------------------------------------ drawing
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
-    let w = (area.width * 48 / 100).clamp(34.min(area.width), 90);
+    let default = (area.width * 48 / 100).clamp(34.min(area.width), 90);
+    let saved = app.settings.splits.get(Divider::Branches);
+    let w = panes::columns(&mut app.hits, Divider::Branches, area, saved, default);
     let [left, right] =
         Layout::horizontal([Constraint::Length(w), Constraint::Min(10)]).areas(area);
     draw_list(app, f, left);

@@ -480,6 +480,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             ("w", "toggle the diff layout: unified / side-by-side"),
             ("z", "toggle unchanged lines: folded / show the whole file"),
+            (
+                "< >  [ ]  =",
+                "resize panes: left pane narrower / wider, history file list shorter / taller, reset",
+            ),
             ("r", "refresh   (status also refreshes automatically)"),
             ("O", "open another repository"),
             ("?", "this help"),
@@ -508,6 +512,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             (
                 "diff header",
                 "click `w unified` / `z folded` to change the global diff options",
+            ),
+            (
+                "border",
+                "drag the border between two panes to resize them (double-click resets it)",
             ),
         ],
     ),

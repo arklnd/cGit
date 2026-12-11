@@ -10,6 +10,7 @@ use crate::app::App;
 use crate::diffview::{self, DiffSlot, DiffView};
 use crate::hits::Pane;
 use crate::listview::{RowList, Scroll, render_rows};
+use crate::panes::{self, Divider};
 use crate::popup::{ConfirmPopup, InputPopup, Popup};
 use crate::theme;
 use crate::util::truncate;
@@ -204,7 +205,9 @@ fn list_key(app: &mut App, key: KeyEvent) -> bool {
 // ------------------------------------------------------------------ drawing
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
-    let w = (area.width * 38 / 100).clamp(30.min(area.width), 70);
+    let default = (area.width * 38 / 100).clamp(30.min(area.width), 70);
+    let saved = app.settings.splits.get(Divider::Stashes);
+    let w = panes::columns(&mut app.hits, Divider::Stashes, area, saved, default);
     let [left, right] =
         Layout::horizontal([Constraint::Length(w), Constraint::Min(10)]).areas(area);
 

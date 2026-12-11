@@ -13,6 +13,7 @@ use crate::git::status::{Status, parse_status};
 use crate::git::{Branch, DiffOpts, Git, RepoState, Stash};
 use crate::hits::{Hits, Pane};
 use crate::jobs::{JobResult, Jobs};
+use crate::panes::{Axis, Divider, Resize};
 use crate::popup::{
     CommitPopup, ConfirmPopup, HelpPopup, InputPopup, MenuPopup, MessagePopup, Outcome, Popup,
 };
@@ -143,6 +144,9 @@ pub struct App {
     /// The scrollbar being dragged with the mouse.
     pub drag: Option<(Pane, Rect)>,
     pub last_click: Option<(Instant, Pane, usize)>,
+    /// The divider being dragged with the mouse.
+    pub resizing: Option<Resize>,
+    pub last_divider_click: Option<(Instant, Divider)>,
     pub jobs: Jobs,
     /// Bumped when diff options change; background diffs from an older generation are dropped.
     pub diff_gen: u64,
@@ -189,6 +193,8 @@ impl App {
             hits: Hits::default(),
             drag: None,
             last_click: None,
+            resizing: None,
+            last_divider_click: None,
             jobs: Jobs::new(!cfg!(test)),
             diff_gen: 0,
             mouse_request: None,
@@ -370,12 +376,17 @@ impl App {
             self.history.diff_key = None;
             self.stash_view.loaded = None;
         }
+        self.save_settings();
+        self.sync();
+    }
+
+    /// Write the settings file (when there is one).
+    pub fn save_settings(&mut self) {
         if let Some(path) = &self.settings_path
             && let Err(e) = self.settings.save(path)
         {
             self.flash_err(format!("Could not save settings: {e}"));
         }
-        self.sync();
     }
 
     /// Fold unchanged areas away, or show the whole file.
@@ -569,6 +580,11 @@ impl App {
             KeyCode::Char(c @ '1'..='6') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
             KeyCode::Char('w') => self.toggle_diff_layout(),
             KeyCode::Char('z') => self.toggle_unchanged(),
+            KeyCode::Char('<') => self.resize_key(Axis::Columns, -1),
+            KeyCode::Char('>') => self.resize_key(Axis::Columns, 1),
+            KeyCode::Char('[') => self.resize_key(Axis::Rows, -1),
+            KeyCode::Char(']') => self.resize_key(Axis::Rows, 1),
+            KeyCode::Char('=') => self.reset_panes(),
             KeyCode::Char('H') => {
                 let i = (self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len();
                 self.set_tab(Tab::ALL[i]);

@@ -10,6 +10,7 @@ mod hits;
 mod jobs;
 mod listview;
 mod mouse;
+mod panes;
 mod popup;
 mod settings;
 mod snapshot;

@@ -10,6 +10,7 @@ use crate::app::{App, External, Tab};
 use crate::diffview::{self, DiffSlot, DiffView};
 use crate::hits::Pane;
 use crate::listview::{RowList, Scroll, render_rows};
+use crate::panes::{self, Divider};
 use crate::popup::{ConfirmPopup, InputPopup, Popup};
 use crate::theme;
 use crate::util::{shorten_left, width};
@@ -557,7 +558,9 @@ fn hunk_action(app: &mut App, discard: bool) {
 // ------------------------------------------------------------------ drawing
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
-    let left_w = (area.width * 36 / 100).clamp(30.min(area.width), 64);
+    let default = (area.width * 36 / 100).clamp(30.min(area.width), 64);
+    let saved = app.settings.splits.get(Divider::Changes);
+    let left_w = panes::columns(&mut app.hits, Divider::Changes, area, saved, default);
     let [left, right] =
         Layout::horizontal([Constraint::Length(left_w), Constraint::Min(10)]).areas(area);
     draw_list(app, f, left);

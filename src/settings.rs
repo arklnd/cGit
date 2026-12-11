@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::panes::Splits;
 use crate::syntax;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -105,6 +106,8 @@ pub struct Settings {
     pub tab_width: u8,
     /// Syntax colour theme for code in diffs, or `off`.
     pub syntax_theme: String,
+    /// Pane sizes the user dragged to.
+    pub splits: Splits,
     /// Capture the mouse (click, wheel, drag). Off lets the terminal select text again.
     pub mouse: bool,
 }
@@ -118,6 +121,7 @@ impl Default for Settings {
             context_lines: 3,
             tab_width: 4,
             syntax_theme: syntax::DEFAULT_THEME.to_string(),
+            splits: Splits::default(),
             mouse: true,
         }
     }
@@ -169,14 +173,16 @@ impl Settings {
                         s.tab_width = n.clamp(1, 16);
                     }
                 }
-                _ => {}
+                other => {
+                    s.splits.parse(other, v);
+                }
             }
         }
         s
     }
 
     pub fn serialize(&self) -> String {
-        format!(
+        let mut text = format!(
             "# cGit settings (edited from the Settings tab)\n\
              diff_layout = {}\n\
              unchanged_lines = {}\n\
@@ -192,7 +198,9 @@ impl Settings {
             self.tab_width,
             self.syntax_theme,
             self.mouse
-        )
+        );
+        text.push_str(&self.splits.serialize());
+        text
     }
 
     /// `$CGIT_CONFIG`, else `$XDG_CONFIG_HOME/cgit/settings.conf`, else `~/.config/cgit/settings.conf`.
@@ -234,9 +242,20 @@ mod tests {
             context_lines: 8,
             tab_width: 2,
             syntax_theme: "Dracula".to_string(),
+            splits: {
+                let mut sp = Splits::default();
+                sp.set(crate::panes::Divider::History, 425);
+                sp.set(crate::panes::Divider::HistoryFiles, 300);
+                sp
+            },
             mouse: false,
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
+    }
+
+    #[test]
+    fn default_settings_write_no_pane_sizes() {
+        assert!(!Settings::default().serialize().contains("split_"));
     }
 
     #[test]

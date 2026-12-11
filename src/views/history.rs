@@ -19,6 +19,7 @@ use crate::graphview;
 use crate::hits::{Hits, Pane};
 use crate::jobs::JobResult;
 use crate::listview::{RowList, Scroll, render_rows};
+use crate::panes::{self, Divider};
 use crate::popup::{ConfirmPopup, InputPopup, MenuPopup, Popup};
 use crate::theme;
 use crate::util::{base64, truncate, width};
@@ -683,16 +684,19 @@ fn diff_key(app: &mut App, key: KeyEvent) -> bool {
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let opts = app.view_opts();
+    let files_split = app.settings.splits.get(Divider::HistoryFiles);
     let st = &mut app.history;
     let hits = &mut app.hits;
     if st.zoom {
-        draw_detail(st, hits, f, area, opts);
+        draw_detail(st, hits, f, area, opts, files_split);
     } else {
-        let w = (area.width * 46 / 100).clamp(30.min(area.width), 100);
+        let default = (area.width * 46 / 100).clamp(30.min(area.width), 100);
+        let saved = app.settings.splits.get(Divider::History);
+        let w = panes::columns(hits, Divider::History, area, saved, default);
         let [left, right] =
             Layout::horizontal([Constraint::Length(w), Constraint::Min(10)]).areas(area);
         draw_graph(st, hits, f, left);
-        draw_detail(st, hits, f, right, opts);
+        draw_detail(st, hits, f, right, opts, files_split);
     }
 }
 
@@ -868,7 +872,14 @@ fn detail_info(c: &Commit, d: &Detail, loading: bool) -> Vec<Line<'static>> {
     lines
 }
 
-fn draw_detail(st: &mut State, hits: &mut Hits, f: &mut Frame, area: Rect, opts: ViewOpts) {
+fn draw_detail(
+    st: &mut State,
+    hits: &mut Hits,
+    f: &mut Frame,
+    area: Rect,
+    opts: ViewOpts,
+    files_split: Option<u16>,
+) {
     let Some(commit) = selected_commit(st).cloned() else {
         f.render_widget(pane_block(title("Commit", false), false), area);
         return;
@@ -885,14 +896,26 @@ fn draw_detail(st: &mut State, hits: &mut Hits, f: &mut Frame, area: Rect, opts:
     };
 
     let info = detail_info(&commit, detail, loading);
-    let info_h = (info.len() as u16 + 2).clamp(5, if st.zoom { 16 } else { 12 });
+    let info_h = (info.len() as u16 + 2)
+        .clamp(5, if st.zoom { 16 } else { 12 })
+        .min(area.height / 2);
+    // sized to the file count unless the user dragged the divider
     let files_h = ((detail.files.len() as u16 + 1).min(8) + 2).max(3);
+    let max_files = (area.height - info_h).saturating_sub(panes::MIN_DIFF_ROWS);
+    let files_h = panes::resolve(
+        area.height,
+        files_split,
+        files_h.min(area.height / 3),
+        panes::MIN_ROWS,
+        max_files,
+    );
     let [info_a, files_a, diff_a] = Layout::vertical([
-        Constraint::Length(info_h.min(area.height / 2)),
-        Constraint::Length(files_h.min(area.height / 3)),
+        Constraint::Length(info_h),
+        Constraint::Length(files_h),
         Constraint::Min(4),
     ])
     .areas(area);
+    panes::rows(hits, Divider::HistoryFiles, files_a, area.height, max_files);
 
     let block = pane_block(title(format!("Commit {}", commit.short()), false), false);
     let inner = block.inner(info_a);

@@ -11,6 +11,7 @@ use crate::git::conflict::{ConflictDoc, Resolution, Segment, parse_conflicts};
 use crate::git::{FileEntry, RepoState};
 use crate::hits::{Hit, Pane};
 use crate::listview::{RowList, Scroll, draw_scrollbar, render_rows};
+use crate::panes::{self, Divider};
 use crate::popup::{ConfirmPopup, Popup};
 use crate::theme;
 use crate::views::{move_sel, pane_block, title};
@@ -365,7 +366,9 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         draw_empty(app, f, area);
         return;
     }
-    let w = (area.width * 30 / 100).clamp(28.min(area.width), 50);
+    let default = (area.width * 30 / 100).clamp(28.min(area.width), 50);
+    let saved = app.settings.splits.get(Divider::Conflicts);
+    let w = panes::columns(&mut app.hits, Divider::Conflicts, area, saved, default);
     let [left, right] =
         Layout::horizontal([Constraint::Length(w), Constraint::Min(10)]).areas(area);
     draw_list(app, &files, f, left);

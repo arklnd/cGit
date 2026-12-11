@@ -46,6 +46,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Settings => views::settings::draw(app, f, body),
     }
     draw_status(f, app, status);
+    // the seam being dragged lights up so it is clear what moves
+    if let Some(r) = app.resizing
+        && let Some(seam) = app.hits.divider_rect(r.d)
+    {
+        f.buffer_mut().set_style(
+            seam,
+            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+        );
+    }
 
     if let Some(p) = app.popup.as_mut() {
         app.hits.begin_modal();

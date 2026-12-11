@@ -4,6 +4,7 @@
 use ratatui::layout::Rect;
 
 use crate::app::Tab;
+use crate::panes::{Divider, Geom};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pane {
@@ -55,6 +56,9 @@ impl Hit {
 #[derive(Default)]
 pub struct Hits {
     items: Vec<(Rect, Hit)>,
+    /// Borders between panes that can be dragged. They are kept apart from `items` so a
+    /// scrollbar that shares the seam keeps its clicks.
+    dividers: Vec<(Rect, Divider, Geom)>,
     /// Entries from this index on belong to an open popup and block everything below.
     modal_from: Option<usize>,
 }
@@ -66,6 +70,7 @@ fn inside(r: Rect, x: u16, y: u16) -> bool {
 impl Hits {
     pub fn clear(&mut self) {
         self.items.clear();
+        self.dividers.clear();
         self.modal_from = None;
     }
 
@@ -73,6 +78,37 @@ impl Hits {
         if rect.width > 0 && rect.height > 0 {
             self.items.push((rect, hit));
         }
+    }
+
+    pub fn add_divider(&mut self, d: Divider, rect: Rect, geom: Geom) {
+        if rect.width > 0 && rect.height > 0 {
+            self.dividers.push((rect, d, geom));
+        }
+    }
+
+    /// The divider under the pointer (none while a popup is open).
+    pub fn divider_at(&self, x: u16, y: u16) -> Option<(Divider, Geom)> {
+        if self.modal_from.is_some() {
+            return None;
+        }
+        self.dividers
+            .iter()
+            .find(|(r, _, _)| inside(*r, x, y))
+            .map(|(_, d, g)| (*d, *g))
+    }
+
+    pub fn divider(&self, d: Divider) -> Option<Geom> {
+        self.dividers
+            .iter()
+            .find(|(_, id, _)| *id == d)
+            .map(|(_, _, g)| *g)
+    }
+
+    pub fn divider_rect(&self, d: Divider) -> Option<Rect> {
+        self.dividers
+            .iter()
+            .find(|(_, id, _)| *id == d)
+            .map(|(r, _, _)| *r)
     }
 
     /// Everything registered from now on is part of a popup; the screen below stops reacting.

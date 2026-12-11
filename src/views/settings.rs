@@ -12,6 +12,7 @@ use crate::git::config::{ConfigScope, Identity, Remote};
 use crate::git::diff::LineKind;
 use crate::hits::Pane;
 use crate::listview::{RowList, Scroll, render_rows};
+use crate::panes::{self, Divider};
 use crate::popup::{ConfirmPopup, InputPopup, Popup};
 use crate::settings::Settings;
 use crate::settings::{CONTEXT_CHOICES, DiffLayout, TAB_CHOICES, Unchanged, cycle};
@@ -55,6 +56,7 @@ pub enum Row {
     TabWidth,
     SyntaxTheme,
     Mouse,
+    PaneSizes,
     Remote(usize),
     AddRemote,
 }
@@ -93,6 +95,7 @@ pub fn rows(st: &State) -> Vec<Row> {
         Row::SyntaxTheme,
         Row::Header("Interface"),
         Row::Mouse,
+        Row::PaneSizes,
         Row::Header("Remotes"),
     ];
     r.extend((0..st.remotes.len()).map(Row::Remote));
@@ -241,6 +244,7 @@ fn adjust(app: &mut App, row: &Row, dir: isize) {
         Row::TabWidth => s.tab_width = cycle(&TAB_CHOICES, s.tab_width, dir),
         Row::SyntaxTheme => s.syntax_theme = syntax::cycle_theme(&s.syntax_theme, dir),
         Row::Mouse => s.mouse = !s.mouse,
+        Row::PaneSizes => s.splits.reset_all(),
         _ => return,
     }
     app.update_settings(s);
@@ -404,8 +408,11 @@ fn remove_remote(app: &mut App, i: usize) {
 // ------------------------------------------------------------- drawing
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
+    let default = area.width * 58 / 100;
+    let saved = app.settings.splits.get(Divider::Settings);
+    let w = panes::columns(&mut app.hits, Divider::Settings, area, saved, default);
     let [left, right] =
-        Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(area);
+        Layout::horizontal([Constraint::Length(w), Constraint::Min(10)]).areas(area);
     draw_list(app, f, left);
     draw_details(app, f, right);
 }
@@ -593,6 +600,18 @@ fn row_line(ctx: &Ctx, row: &Row, w: usize, remote_name_w: usize) -> Line<'stati
                 Span::styled(
                     format!("‹ {} ›", s.syntax_theme),
                     Style::new().add_modifier(Modifier::BOLD),
+                )
+            },
+        ]),
+        Row::PaneSizes => Line::from(vec![
+            Span::raw("   "),
+            label("Pane sizes", 20),
+            if s.splits.is_default() {
+                Span::styled("default", theme::muted())
+            } else {
+                Span::styled(
+                    "custom  (Enter resets them all)",
+                    Style::new().fg(theme::OK).add_modifier(Modifier::BOLD),
                 )
             },
         ]),
@@ -838,6 +857,31 @@ fn draw_details(app: &App, f: &mut Frame, area: Rect) {
             ));
             lines.push(Line::raw(""));
             lines.extend(keys(&[("Enter l", "next theme"), ("h", "previous")]));
+        }
+        Row::PaneSizes => {
+            lines.push(bold("Pane sizes"));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "Drag the border between two panes to resize them. The sizes are remembered per tab, as a share of the window, so they survive a terminal resize.",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                if app.settings.splits.is_default() {
+                    "All panes have their built-in size."
+                } else {
+                    "Some panes have a custom size."
+                },
+                theme::muted(),
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[
+                ("drag", "the border between two panes"),
+                ("dbl-click", "the border: reset that pane"),
+                ("< >", "narrower / wider left pane"),
+                ("[ ]", "shorter / taller file list (History)"),
+                ("=", "reset this tab's panes"),
+                ("Enter", "reset every tab's panes"),
+            ]));
         }
         Row::Remote(i) => {
             if let Some(r) = app.settings_view.remotes.get(i) {
@@ -1387,6 +1431,40 @@ mod tests {
         s.syntax_theme = syntax::OFF.to_string();
         app.update_settings(s);
         assert_eq!(keyword_colour(&mut app), Some(Color::Green));
+    }
+
+    #[test]
+    fn the_pane_sizes_row_shows_and_resets_custom_sizes() {
+        use crate::panes::Divider;
+        let r = TestRepo::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.conf");
+        let mut settings = Settings::default();
+        settings.splits.set(Divider::Changes, 600);
+        settings.splits.set(Divider::History, 300);
+        let mut app = App::new_with(r.git.clone(), settings, Some(path.clone()));
+        app.set_tab(Tab::Settings);
+
+        select(&mut app, Row::PaneSizes);
+        let screen = render(&mut app, 130, 34);
+        assert!(
+            screen.contains("Pane sizes") && screen.contains("custom"),
+            "{screen}"
+        );
+        assert!(screen.contains("Drag the border"), "{screen}");
+        assert!(
+            !is_option_row(&app.settings_view, app.settings_view.selected),
+            "no accidental reset by a click"
+        );
+
+        key(&mut app, KeyCode::Enter);
+        assert!(app.settings.splits.is_default());
+        assert!(Settings::load(&path).splits.is_default());
+        let screen = render(&mut app, 130, 34);
+        assert!(
+            screen.contains("default") && !screen.contains("custom"),
+            "{screen}"
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "cGit"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 description = "A terminal Git client in the spirit of GitHub Desktop and Sourcetree, built with Ratatui"
 

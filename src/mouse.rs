@@ -13,7 +13,7 @@ use crate::app::App;
 use crate::hits::{Hit, Pane, track_ratio};
 use crate::views;
 
-const DOUBLE_CLICK: Duration = Duration::from_millis(450);
+pub const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 const WHEEL_STEP: isize = 3;
 const HSCROLL_STEP: isize = 6;
 
@@ -29,8 +29,11 @@ impl App {
         let (x, y) = (ev.column, ev.row);
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => self.mouse_down(x, y),
-            MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(y),
-            MouseEventKind::Up(MouseButton::Left) => self.drag = None,
+            MouseEventKind::Drag(MouseButton::Left) => self.mouse_drag(x, y),
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.drag = None;
+                self.drop_divider();
+            }
             MouseEventKind::ScrollUp => self.mouse_wheel(x, y, -WHEEL_STEP, ev.modifiers),
             MouseEventKind::ScrollDown => self.mouse_wheel(x, y, WHEEL_STEP, ev.modifiers),
             MouseEventKind::ScrollLeft => self.mouse_hscroll(x, y, -HSCROLL_STEP),
@@ -42,7 +45,15 @@ impl App {
     }
 
     fn mouse_down(&mut self, x: u16, y: u16) {
-        let Some((rect, hit)) = self.hits.at(x, y) else {
+        let top = self.hits.at(x, y);
+        // the seam between two panes (a scrollbar that sits on it keeps its own clicks)
+        if let Some((d, geom)) = self.hits.divider_at(x, y)
+            && !matches!(top, Some((_, Hit::Bar(_))))
+        {
+            self.grab_divider(d, geom, x, y);
+            return;
+        }
+        let Some((rect, hit)) = top else {
             return;
         };
         match hit {
@@ -67,10 +78,11 @@ impl App {
         }
     }
 
-    fn mouse_drag(&mut self, y: u16) {
+    fn mouse_drag(&mut self, x: u16, y: u16) {
         if let Some((pane, track)) = self.drag {
             self.scroll_to(pane, track_ratio(track, y));
         }
+        self.drag_divider(x, y);
     }
 
     /// Two clicks on the same row in quick succession.
@@ -942,5 +954,440 @@ mod tests {
             mouse(app, MouseEventKind::ScrollDown, x, y, KeyModifiers::NONE);
             mouse(app, MouseEventKind::ScrollUp, x, y, KeyModifiers::NONE);
         }
+    }
+
+    // ------------------------------------------------------------ resizing panes
+
+    use crate::panes::{Divider, Geom, permille};
+
+    fn seam(app: &App, d: Divider) -> Geom {
+        app.hits
+            .divider(d)
+            .unwrap_or_else(|| panic!("{d:?} is not on screen"))
+    }
+
+    fn down(app: &mut App, x: u16, y: u16) {
+        mouse(
+            app,
+            MouseEventKind::Down(MouseButton::Left),
+            x,
+            y,
+            KeyModifiers::NONE,
+        );
+    }
+
+    fn drag(app: &mut App, x: u16, y: u16) {
+        mouse(
+            app,
+            MouseEventKind::Drag(MouseButton::Left),
+            x,
+            y,
+            KeyModifiers::NONE,
+        );
+    }
+
+    fn up(app: &mut App, x: u16, y: u16) {
+        mouse(
+            app,
+            MouseEventKind::Up(MouseButton::Left),
+            x,
+            y,
+            KeyModifiers::NONE,
+        );
+    }
+
+    /// Grab the seam of a side-by-side split, move the pointer one cell at a time to column
+    /// `to` and let go.
+    fn drag_seam(app: &mut App, d: Divider, to: u16, w: u16, h: u16) {
+        let g = seam(app, d);
+        let (x, y) = (g.origin + g.size, 8);
+        down(app, x, y);
+        let step: i32 = if to >= x { 1 } else { -1 };
+        let mut at = x as i32;
+        while at != to as i32 {
+            at += step;
+            drag(app, at as u16, y);
+            draw(app, w, h);
+        }
+        up(app, to, y);
+    }
+
+    fn app_with_settings_file() -> (TestRepo, App, std::path::PathBuf, tempfile::TempDir) {
+        let (r, _) = busy_repo();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.conf");
+        let app = App::new_with(r.git.clone(), Settings::default(), Some(path.clone()));
+        (r, app, path, dir)
+    }
+
+    #[test]
+    fn dragging_the_border_resizes_the_left_pane_and_saves_it() {
+        let (_r, mut app, path, _dir) = app_with_settings_file();
+        draw(&mut app, 120, 30);
+        let before = seam(&app, Divider::Changes);
+        assert_eq!((before.origin, before.total), (0, 120));
+
+        drag_seam(
+            &mut app,
+            Divider::Changes,
+            before.origin + before.size + 12,
+            120,
+            30,
+        );
+        let after = seam(&app, Divider::Changes);
+        assert_eq!(
+            after.size,
+            before.size + 12,
+            "the border followed the pointer"
+        );
+        assert!(app.resizing.is_none());
+        let saved = Settings::load(&path);
+        assert_eq!(
+            saved.splits.get(Divider::Changes),
+            Some(permille(after.size, 120)),
+            "saved when the button went up"
+        );
+
+        // and back again, to the left
+        drag_seam(&mut app, Divider::Changes, 30, 120, 30);
+        assert_eq!(seam(&app, Divider::Changes).size, 30);
+    }
+
+    #[test]
+    fn a_drag_keeps_both_panes_usable() {
+        let (_r, mut app, _path, _dir) = app_with_settings_file();
+        draw(&mut app, 120, 30);
+        drag_seam(&mut app, Divider::Changes, 119, 120, 30);
+        assert_eq!(
+            seam(&app, Divider::Changes).size,
+            100,
+            "the diff keeps 20 columns"
+        );
+        drag_seam(&mut app, Divider::Changes, 0, 120, 30);
+        assert_eq!(
+            seam(&app, Divider::Changes).size,
+            14,
+            "the list keeps 14 columns"
+        );
+    }
+
+    #[test]
+    fn the_border_does_not_jump_when_grabbed_on_its_left_column() {
+        let (_r, mut app, _path, _dir) = app_with_settings_file();
+        draw(&mut app, 120, 30);
+        let g = seam(&app, Divider::Changes);
+        // the list's last column belongs to the seam too (here it is not a scrollbar row)
+        let (x, y) = (g.origin + g.size - 1, 28);
+        assert!(app.hits.divider_at(x, y).is_some());
+        down(&mut app, x, y);
+        drag(&mut app, x + 5, y);
+        up(&mut app, x + 5, y);
+        draw(&mut app, 120, 30);
+        assert_eq!(seam(&app, Divider::Changes).size, g.size + 5);
+    }
+
+    #[test]
+    fn the_border_lights_up_while_it_is_dragged() {
+        let (_r, mut app, _path, _dir) = app_with_settings_file();
+        draw(&mut app, 120, 30);
+        let g = seam(&app, Divider::Changes);
+        let x = g.origin + g.size;
+        let colour_at = |app: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            term.draw(|f| crate::ui::draw(f, app)).unwrap();
+            let style = term.backend().buffer()[(x + 4, 8)].style();
+            (
+                style.fg,
+                term.backend().buffer()[(x + 4, 8)].symbol().to_string(),
+            )
+        };
+        assert_ne!(colour_at(&mut app).0, Some(crate::theme::ACCENT));
+        down(&mut app, x, 8);
+        drag(&mut app, x + 4, 8);
+        let (fg, symbol) = colour_at(&mut app);
+        assert_eq!(symbol, "│", "the seam moved under the pointer");
+        assert_eq!(fg, Some(crate::theme::ACCENT));
+        up(&mut app, x + 4, 8);
+        assert_ne!(
+            colour_at(&mut app).0,
+            Some(crate::theme::ACCENT),
+            "back to normal"
+        );
+    }
+
+    #[test]
+    fn a_scrollbar_on_the_seam_keeps_its_clicks() {
+        let (_r, mut app, _path, _dir) = app_with_settings_file();
+        draw(&mut app, 120, 30);
+        let bar = at(&app, Hit::Bar(Pane::ChangesList));
+        assert!(
+            app.hits.divider_at(bar.x, bar.y + 2).is_some(),
+            "the bar sits on the seam"
+        );
+        down(&mut app, bar.x, bar.y + bar.height / 2);
+        assert!(app.drag.is_some(), "the scrollbar was grabbed");
+        assert!(app.resizing.is_none());
+        up(&mut app, bar.x, bar.y + bar.height / 2);
+        assert!(app.settings.splits.is_default());
+    }
+
+    #[test]
+    fn a_double_click_on_the_border_restores_the_default() {
+        let (_r, mut app, path, _dir) = app_with_settings_file();
+        draw(&mut app, 120, 30);
+        let default = seam(&app, Divider::Changes).size;
+        drag_seam(&mut app, Divider::Changes, default + 15, 120, 30);
+        assert!(Settings::load(&path).splits.get(Divider::Changes).is_some());
+
+        draw(&mut app, 120, 30);
+        let g = seam(&app, Divider::Changes);
+        let x = g.origin + g.size;
+        down(&mut app, x, 8);
+        up(&mut app, x, 8);
+        down(&mut app, x, 8);
+        up(&mut app, x, 8);
+        draw(&mut app, 120, 30);
+        assert_eq!(seam(&app, Divider::Changes).size, default);
+        assert!(
+            Settings::load(&path).splits.is_default(),
+            "the reset is saved too"
+        );
+    }
+
+    #[test]
+    fn a_plain_click_on_the_border_changes_and_saves_nothing() {
+        let (_r, mut app, path, _dir) = app_with_settings_file();
+        draw(&mut app, 120, 30);
+        let g = seam(&app, Divider::Changes);
+        let x = g.origin + g.size;
+        down(&mut app, x, 8);
+        up(&mut app, x, 8);
+        assert!(app.settings.splits.is_default());
+        assert!(!path.exists(), "no settings file was written");
+    }
+
+    #[test]
+    fn an_open_popup_blocks_the_borders() {
+        let (_r, mut app, _path, _dir) = app_with_settings_file();
+        key(&mut app, '?');
+        draw(&mut app, 120, 30);
+        let g = seam(&app, Divider::Changes);
+        down(&mut app, g.origin + g.size, 8);
+        assert!(app.resizing.is_none());
+    }
+
+    #[test]
+    fn every_side_by_side_tab_has_a_border_to_drag() {
+        let (_r, mut app, _path, _dir) = app_with_settings_file();
+        for (tab, d) in [
+            (Tab::Changes, Divider::Changes),
+            (Tab::History, Divider::History),
+            (Tab::Branches, Divider::Branches),
+            (Tab::Stashes, Divider::Stashes),
+            (Tab::Settings, Divider::Settings),
+        ] {
+            app.set_tab(tab);
+            draw(&mut app, 120, 30);
+            let g = seam(&app, d);
+            drag_seam(&mut app, d, g.origin + g.size + 7, 120, 30);
+            assert_eq!(seam(&app, d).size, g.size + 7, "{tab:?}");
+        }
+    }
+
+    #[test]
+    fn a_saved_size_decides_the_layout() {
+        let (r, _) = busy_repo();
+        let mut settings = Settings::default();
+        settings.splits.set(Divider::Changes, 700);
+        let mut app = App::new_with(r.git.clone(), settings, None);
+        let screen = draw(&mut app, 120, 30);
+        assert_eq!(seam(&app, Divider::Changes).size, 84);
+        let top: Vec<char> = screen.lines().nth(2).unwrap().chars().collect();
+        assert_eq!(
+            (top[83], top[84]),
+            ('┐', '┌'),
+            "the second pane starts at column 84"
+        );
+        // the same share on a narrower terminal: the panes scale with the window
+        let screen = draw(&mut app, 100, 30);
+        assert_eq!(seam(&app, Divider::Changes).size, 70);
+        let top: Vec<char> = screen.lines().nth(2).unwrap().chars().collect();
+        assert_eq!((top[69], top[70]), ('┐', '┌'));
+    }
+
+    #[test]
+    fn the_keys_move_the_border_and_reset_it() {
+        let (_r, mut app, path, _dir) = app_with_settings_file();
+        draw(&mut app, 120, 30);
+        let start = seam(&app, Divider::Changes).size;
+        key(&mut app, '>');
+        draw(&mut app, 120, 30);
+        assert_eq!(
+            seam(&app, Divider::Changes).size,
+            start + 3,
+            "3% of 120 columns"
+        );
+        key(&mut app, '>');
+        draw(&mut app, 120, 30);
+        key(&mut app, '<');
+        draw(&mut app, 120, 30);
+        assert_eq!(seam(&app, Divider::Changes).size, start + 3);
+        assert_eq!(
+            Settings::load(&path).splits.get(Divider::Changes),
+            Some(permille(start + 3, 120)),
+            "every step is saved"
+        );
+
+        key(&mut app, '=');
+        draw(&mut app, 120, 30);
+        assert_eq!(seam(&app, Divider::Changes).size, start);
+        assert_eq!(app.flash.as_ref().unwrap().text, "Pane sizes reset");
+        key(&mut app, '=');
+        assert!(
+            app.flash
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("already the default")
+        );
+    }
+
+    #[test]
+    fn the_keys_stop_at_the_limits() {
+        let (_r, mut app, _path, _dir) = app_with_settings_file();
+        draw(&mut app, 120, 30);
+        for _ in 0..60 {
+            key(&mut app, '>');
+            draw(&mut app, 120, 30);
+        }
+        assert_eq!(seam(&app, Divider::Changes).size, 100);
+        for _ in 0..60 {
+            key(&mut app, '<');
+            draw(&mut app, 120, 30);
+        }
+        assert_eq!(seam(&app, Divider::Changes).size, 14);
+    }
+
+    #[test]
+    fn rows_keys_explain_when_there_is_nothing_to_resize() {
+        let (_r, mut app, _path, _dir) = app_with_settings_file();
+        draw(&mut app, 120, 30);
+        key(&mut app, ']');
+        assert!(
+            app.flash
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("no stacked split")
+        );
+        assert!(app.settings.splits.is_default());
+    }
+
+    /// A commit that changes `n` files, shown in the History tab.
+    fn history_app(n: usize) -> (TestRepo, App) {
+        let r = TestRepo::new();
+        r.commit_file("seed.txt", "x\n", "seed");
+        for i in 0..n {
+            r.write(&format!("src/file{i}.txt"), "line\n");
+        }
+        r.sh(&["add", "-A"]);
+        r.sh(&["commit", "-q", "-m", "many files"]);
+        let mut app = App::new(r.git.clone());
+        app.set_tab(Tab::History);
+        (r, app)
+    }
+
+    #[test]
+    fn the_file_list_in_history_can_be_dragged_taller_and_shorter() {
+        let (_r, mut app) = history_app(12);
+        draw(&mut app, 140, 40);
+        let before = seam(&app, Divider::HistoryFiles);
+        let rect = app.hits.divider_rect(Divider::HistoryFiles).unwrap();
+        assert_eq!(rect.height, 1);
+        assert_eq!(
+            rect.y,
+            before.origin + before.size - 1,
+            "the list's bottom border row"
+        );
+
+        let (x, y) = (rect.x + 5, rect.y);
+        down(&mut app, x, y);
+        for dy in 1..=4 {
+            drag(&mut app, x, y + dy);
+            draw(&mut app, 140, 40);
+        }
+        up(&mut app, x, y + 4);
+        assert_eq!(seam(&app, Divider::HistoryFiles).size, before.size + 4);
+        assert!(app.settings.splits.get(Divider::HistoryFiles).is_some());
+
+        // all the way up stops at a border pair plus one row
+        let rect = app.hits.divider_rect(Divider::HistoryFiles).unwrap();
+        down(&mut app, rect.x + 5, rect.y);
+        drag(&mut app, rect.x + 5, 0);
+        up(&mut app, rect.x + 5, 0);
+        draw(&mut app, 140, 40);
+        assert_eq!(seam(&app, Divider::HistoryFiles).size, 3);
+    }
+
+    #[test]
+    fn the_diff_in_history_always_keeps_some_rows() {
+        let (_r, mut app) = history_app(12);
+        draw(&mut app, 140, 40);
+        let rect = app.hits.divider_rect(Divider::HistoryFiles).unwrap();
+        down(&mut app, rect.x + 5, rect.y);
+        drag(&mut app, rect.x + 5, 39);
+        up(&mut app, rect.x + 5, 39);
+        let screen = draw(&mut app, 140, 40);
+        let g = seam(&app, Divider::HistoryFiles);
+        assert!(g.size < g.max + 1);
+        assert!(app.history.diff.height >= 2, "{screen}");
+    }
+
+    #[test]
+    fn the_row_keys_resize_the_file_list_in_history() {
+        let (_r, mut app) = history_app(12);
+        draw(&mut app, 140, 40);
+        let start = seam(&app, Divider::HistoryFiles);
+        let step = (start.total as u32 * 30 / 1000).max(1) as u16;
+        key(&mut app, ']');
+        draw(&mut app, 140, 40);
+        assert_eq!(seam(&app, Divider::HistoryFiles).size, start.size + step);
+        key(&mut app, '[');
+        draw(&mut app, 140, 40);
+        assert_eq!(seam(&app, Divider::HistoryFiles).size, start.size);
+        // the column keys move the other border of the same tab
+        let cols = seam(&app, Divider::History).size;
+        key(&mut app, '>');
+        draw(&mut app, 140, 40);
+        assert!(seam(&app, Divider::History).size > cols);
+        // `=` resets both
+        key(&mut app, ']');
+        draw(&mut app, 140, 40);
+        key(&mut app, '=');
+        draw(&mut app, 140, 40);
+        assert!(app.settings.splits.is_default());
+    }
+
+    #[test]
+    fn a_zoomed_commit_has_no_side_by_side_border() {
+        let (_r, mut app) = history_app(3);
+        draw(&mut app, 140, 40);
+        assert!(app.hits.divider(Divider::History).is_some());
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        draw(&mut app, 140, 40);
+        assert!(app.history.zoom);
+        assert!(app.hits.divider(Divider::History).is_none());
+        assert!(
+            app.hits.divider(Divider::HistoryFiles).is_some(),
+            "the list/diff one remains"
+        );
+        key(&mut app, '<');
+        assert!(
+            app.flash
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("no side-by-side split")
+        );
     }
 }

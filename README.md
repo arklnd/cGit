@@ -44,13 +44,15 @@ Interface* if you prefer selecting text with the terminal; Shift+drag selects wh
 | **double-click** | stage/unstage a file · zoom a commit · switch to a branch · open a conflicted file · edit a setting |
 | **wheel** | scroll the list or diff under the pointer without moving the selection (Shift+wheel scrolls diffs sideways) |
 | **scrollbar** | every list, diff, conflict document and long popup has one on its right edge: click to jump, drag to scroll |
+| **border between panes** | drag it to resize (the list and the diff, the history graph and the commit, the file list and its diff); double-click it to reset that pane |
 | **diff header** | click `w unified` / `z folded` to change the global diff options (the same as pressing `w` / `z`) |
 | **popups** | click an item in the branch switcher or a menu; click outside a list popup to dismiss it |
 
 ## Keys at a glance
 
 Global: `1`-`6` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` pull · `P` push ·
-`w` unified ⇄ side-by-side diff · `z` fold unchanged lines ⇄ whole file · `r` refresh · `O` open repo · `?` help · `q` quit
+`w` unified ⇄ side-by-side diff · `z` fold unchanged lines ⇄ whole file ·
+`<` `>` narrower / wider left pane · `[` `]` shorter / taller file list in History · `=` reset pane sizes · `r` refresh · `O` open repo · `?` help · `q` quit
 
 | Changes | | History | |
 |---|---|---|---|
@@ -118,6 +120,18 @@ identity settings and keeps your commit message for when you are back.
   setting each, stored once and used by every diff in every tab. The chips in each diff header and
   the `w` / `z` keys are just shortcuts to those same settings.
 
+* **Panes are resizable, and sizes are remembered.** Every tab with two panes next to each other
+  has a border you can drag, and History also has one between the file list and the diff. Each
+  frame a view registers its dividers (`src/panes.rs`: where the seam is, how big the first pane
+  is, how far it may go), so the mouse and the keys (`<` `>` `[` `]` `=`) work from that and never
+  need to know a tab's layout. Sizes are stored per tab as a share of the width or height
+  (`split_changes = 36.5` in `settings.conf`, only for the ones you changed), so they scale with
+  the terminal and the built-in sizes stay in force until you touch one. The panes never get
+  narrower than 14 columns, and the one next to them keeps at least 20 (the diff below the file
+  list keeps 4 rows). The seam covers both border columns, but a scrollbar that sits on it keeps its
+  clicks. A double-click resets one border; two quick drags in a row do not count as one. The
+  Settings tab shows whether any size is custom and resets them all.
+
 * **Syntax colours come from real grammars.** Code in diffs is coloured with `syntect` using the
   grammars and themes that `bat` ships (via `two-face`, pure Rust, no C dependency), so TypeScript,
   TOML, Dockerfile, YAML and the rest work; the language comes from the file name, unknown files
@@ -168,6 +182,7 @@ identity settings and keeps your commit message for when you are back.
 src/graph.rs   commit-graph lane layout; src/graphview.rs draws it with box characters
 src/git/       git wrapper + parsers (status, log graph, branches, diff, conflict markers, config)
 src/settings.rs  cGit's own display options and their file format
+src/panes.rs   draggable pane borders: sizes, limits, mouse drag and resize keys
 src/views/     one module per tab: state, key handling, drawing
 src/popup.rs   input / confirm / menu / message / help / commit popups
 src/switcher.rs  the branch switcher widget

@@ -1,7 +1,7 @@
 [package]
 name = "cGit"
-version = "0.1.0"
-edition = "2024"
+version = "0.0.3"
+edition = "2026"
 description = "A terminal Git client in the spirit of GitHub Desktop and Sourcetree, built with Ratatui"
 
 [dependencies]

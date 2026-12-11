@@ -49,7 +49,9 @@ fn main() -> Result<()> {
             return Ok(());
         }
         if a == "-V" || a == "--version" {
-            println!("cGit {}", env!("CARGO_PKG_VERSION"));
+            // CGIT_VERSION is set by the release workflow (e.g. to add a pre-release suffix).
+            let version = option_env!("CGIT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+            println!("cGit {version}");
             return Ok(());
         }
     }

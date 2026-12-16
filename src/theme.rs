@@ -8,6 +8,11 @@ pub const ERR: Color = Color::Red;
 pub const SEL_BG: Color = Color::Rgb(48, 54, 74);
 pub const ADD_BG: Color = Color::Rgb(18, 52, 28);
 pub const DEL_BG: Color = Color::Rgb(66, 24, 28);
+/// The words that changed inside a line, on top of `ADD_BG` / `DEL_BG`.
+pub const ADD_BG_STRONG: Color = Color::Rgb(32, 98, 52);
+pub const DEL_BG_STRONG: Color = Color::Rgb(122, 38, 46);
+/// The hatching that fills the side of a diff that has no line to show.
+pub const HATCH: Color = Color::Rgb(62, 62, 70);
 pub const OURS_BG: Color = Color::Rgb(18, 52, 28);
 pub const THEIRS_BG: Color = Color::Rgb(20, 40, 72);
 

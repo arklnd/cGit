@@ -6,6 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{ListItem, Paragraph, Wrap};
 
 use crate::action::{Action, GitCmd};
+use crate::align;
 use crate::app::{App, Tab};
 use crate::git::BranchKind;
 use crate::git::config::{ConfigScope, Identity, Remote};
@@ -15,7 +16,9 @@ use crate::listview::{RowList, Scroll, render_rows};
 use crate::panes::{self, Divider};
 use crate::popup::{ConfirmPopup, InputPopup, Popup};
 use crate::settings::Settings;
-use crate::settings::{CONTEXT_CHOICES, DiffLayout, TAB_CHOICES, Unchanged, cycle};
+use crate::settings::{
+    CONTEXT_CHOICES, DiffLayout, SideBySideStyle, TAB_CHOICES, Unchanged, cycle,
+};
 use crate::syntax;
 use crate::theme;
 use crate::util::{shorten_left, truncate, width};
@@ -50,6 +53,7 @@ pub enum Row {
     Summary,
     Identity(Field, ConfigScope),
     Layout,
+    SideBySideStyle,
     Unchanged,
     IgnoreWhitespace,
     Context,
@@ -88,6 +92,7 @@ pub fn rows(st: &State) -> Vec<Row> {
         Row::Identity(Field::Email, ConfigScope::Global),
         Row::Header("Diff"),
         Row::Layout,
+        Row::SideBySideStyle,
         Row::Unchanged,
         Row::IgnoreWhitespace,
         Row::Context,
@@ -115,6 +120,7 @@ pub fn is_option_row(st: &State, index: usize) -> bool {
         rows(st).get(index),
         Some(
             Row::Layout
+                | Row::SideBySideStyle
                 | Row::Unchanged
                 | Row::IgnoreWhitespace
                 | Row::Context
@@ -238,6 +244,7 @@ fn adjust(app: &mut App, row: &Row, dir: isize) {
     let mut s = app.settings.clone();
     match row {
         Row::Layout => s.diff_layout = s.diff_layout.toggle(),
+        Row::SideBySideStyle => s.side_by_side_style = s.side_by_side_style.toggle(),
         Row::Unchanged => s.unchanged = s.unchanged.toggle(),
         Row::IgnoreWhitespace => s.ignore_whitespace = !s.ignore_whitespace,
         Row::Context => s.context_lines = cycle(&CONTEXT_CHOICES, s.context_lines, dir),
@@ -533,6 +540,30 @@ fn row_line(ctx: &Ctx, row: &Row, w: usize, remote_name_w: usize) -> Line<'stati
                 radio(s.diff_layout == DiffLayout::SideBySide, "Side-by-side"),
             ])
         }
+        Row::SideBySideStyle => {
+            let radio = |on: bool, text: &str| {
+                if on {
+                    Span::styled(
+                        format!("(•) {text}  "),
+                        Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::styled(format!("( ) {text}  "), theme::muted())
+                }
+            };
+            Line::from(vec![
+                Span::raw("   "),
+                label("Side-by-side style", 20),
+                radio(
+                    s.side_by_side_style == SideBySideStyle::Classic,
+                    SideBySideStyle::Classic.label(),
+                ),
+                radio(
+                    s.side_by_side_style == SideBySideStyle::Aligned,
+                    SideBySideStyle::Aligned.label(),
+                ),
+            ])
+        }
         Row::Unchanged => {
             let radio = |on: bool, text: &str| {
                 if on {
@@ -653,6 +684,42 @@ fn keys(pairs: &[(&str, &str)]) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// Three removed lines facing two added ones, laid out the way `style` does it.
+fn style_preview(style: SideBySideStyle) -> Vec<Line<'static>> {
+    const W: usize = 10;
+    let (old, new) = (["x = 1;", "y = 2;", "z = 3;"], ["y = 2;", "z = 3;"]);
+    let rows: Vec<(Option<usize>, Option<usize>)> = match style {
+        SideBySideStyle::Classic => vec![(Some(0), Some(0)), (Some(1), Some(1)), (Some(2), None)],
+        SideBySideStyle::Aligned => align::align_lines(&old, &new),
+    };
+    let side = |text: Option<&str>, add: bool| -> Span<'static> {
+        match (text, add) {
+            (Some(t), false) => Span::styled(
+                format!("-{t:<W$}"),
+                Style::new().fg(Color::Red).bg(theme::DEL_BG),
+            ),
+            (Some(t), true) => Span::styled(
+                format!("+{t:<W$}"),
+                Style::new().fg(Color::Green).bg(theme::ADD_BG),
+            ),
+            (None, _) if style == SideBySideStyle::Aligned => {
+                Span::styled("╱".repeat(W + 1), Style::new().fg(theme::HATCH))
+            }
+            (None, _) => Span::raw(" ".repeat(W + 1)),
+        }
+    };
+    rows.into_iter()
+        .map(|(o, n)| {
+            Line::from(vec![
+                Span::raw("  "),
+                side(o.map(|i| old[i]), false),
+                Span::styled("│", theme::muted()),
+                side(n.map(|i| new[i]), true),
+            ])
+        })
+        .collect()
+}
+
 /// A few lines of code as they look in a diff with the chosen theme.
 fn syntax_preview(setting: &str) -> Vec<Line<'static>> {
     let theme_name = syntax::resolve(setting);
@@ -744,6 +811,36 @@ fn draw_details(app: &App, f: &mut Frame, area: Rect) {
                 ("Enter h l", "switch"),
                 ("w", "switch from any tab"),
                 ("click", "the chip in any diff header"),
+            ]));
+        }
+        Row::SideBySideStyle => {
+            lines.push(bold("Side-by-side style"));
+            lines.push(Line::styled(
+                "Global: applies to every side-by-side diff in every tab.",
+                Style::new().fg(theme::ACCENT),
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "Classic puts removed and added lines next to each other in the order they come. When a block was re-indented, or lines were added or removed in it, the two sides drift apart.",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "VS Code puts lines that say the same (ignoring indentation) on one row, leaves a hatched gap where a line has no counterpart, and highlights the words that changed inside a line.",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled("Classic", theme::muted()));
+            lines.extend(style_preview(SideBySideStyle::Classic));
+            lines.push(Line::styled("VS Code", theme::muted()));
+            lines.extend(style_preview(SideBySideStyle::Aligned));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "Only used while a diff is shown side by side; unified diffs look the same either way.",
+                theme::muted(),
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[
+                ("Enter h l", "switch"),
+                ("w", "unified / side-by-side from any tab"),
             ]));
         }
         Row::Unchanged => {
@@ -1610,6 +1707,84 @@ mod tests {
                 .lines()
                 .any(|l| l.contains("beta") && l.contains("BETA CHANGED"))
         );
+    }
+
+    #[test]
+    fn the_side_by_side_style_is_chosen_in_the_settings_tab_and_saved() {
+        let r = TestRepo::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cgit").join("settings.conf");
+        let mut app = App::new_with(r.git.clone(), Settings::default(), Some(path.clone()));
+        app.set_tab(Tab::Settings);
+        assert_eq!(app.settings.side_by_side_style, SideBySideStyle::Classic);
+
+        select(&mut app, Row::SideBySideStyle);
+        let screen = render(&mut app, 140, 40);
+        assert!(
+            screen.contains("Side-by-side style")
+                && screen.contains("(•) Classic")
+                && screen.contains("( ) VS Code"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains('╱'),
+            "the preview shows the hatched gap:\n{screen}"
+        );
+
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.settings.side_by_side_style, SideBySideStyle::Aligned);
+        assert_eq!(
+            Settings::load(&path).side_by_side_style,
+            SideBySideStyle::Aligned
+        );
+        assert!(render(&mut app, 140, 40).contains("(•) VS Code"));
+        press(&mut app, 'h');
+        assert_eq!(app.settings.side_by_side_style, SideBySideStyle::Classic);
+        press(&mut app, 'l');
+        assert_eq!(app.settings.side_by_side_style, SideBySideStyle::Aligned);
+        assert!(
+            is_option_row(
+                &app.settings_view,
+                rows(&app.settings_view)
+                    .iter()
+                    .position(|r| *r == Row::SideBySideStyle)
+                    .unwrap()
+            ),
+            "one click changes it, like the other choices"
+        );
+    }
+
+    #[test]
+    fn a_reindented_block_lines_up_in_the_vscode_style_only() {
+        let r = TestRepo::new();
+        r.commit_file(
+            "a.txt",
+            "fn header() {\n    alpha();\n    beta();\n    gamma();\n}\n",
+            "init",
+        );
+        r.write("a.txt", "fn header() {\n  beta();\n  gamma();\n}\n");
+        let both_sides = |screen: &str| {
+            screen
+                .lines()
+                .filter(|l| l.matches("beta();").count() == 2)
+                .count()
+        };
+
+        for (style, shared) in [(SideBySideStyle::Classic, 0), (SideBySideStyle::Aligned, 1)] {
+            let settings = Settings {
+                diff_layout: DiffLayout::SideBySide,
+                side_by_side_style: style,
+                ..Settings::default()
+            };
+            let mut app = App::new_with(r.git.clone(), settings, None);
+            let screen = render(&mut app, 140, 24);
+            assert_eq!(
+                both_sides(&screen),
+                shared,
+                "{style:?}: old and new `beta();` on one row?\n{screen}"
+            );
+            assert_eq!(screen.contains('╱'), style == SideBySideStyle::Aligned);
+        }
     }
 
     fn ctx_of(app: &App) -> Ctx<'_> {

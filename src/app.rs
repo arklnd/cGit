@@ -336,6 +336,7 @@ impl App {
     pub fn view_opts(&self) -> ViewOpts {
         ViewOpts {
             layout: self.settings.diff_layout,
+            side_by_side: self.settings.side_by_side_style,
             unchanged: self.settings.unchanged,
             tab_width: self.settings.tab_width as usize,
             syntax: syntax::resolve(&self.settings.syntax_theme),

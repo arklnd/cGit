@@ -44,6 +44,48 @@ impl DiffLayout {
     }
 }
 
+/// How a side-by-side diff pairs up removed and added lines.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SideBySideStyle {
+    /// Removed and added lines face each other in the order they come.
+    #[default]
+    Classic,
+    /// Like VS Code: matching lines share a row, a line without a counterpart faces a hatched
+    /// gap, and the words that changed inside a line are highlighted.
+    Aligned,
+}
+
+impl SideBySideStyle {
+    pub fn toggle(self) -> SideBySideStyle {
+        match self {
+            SideBySideStyle::Classic => SideBySideStyle::Aligned,
+            SideBySideStyle::Aligned => SideBySideStyle::Classic,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SideBySideStyle::Classic => "Classic",
+            SideBySideStyle::Aligned => "VS Code",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            SideBySideStyle::Classic => "classic",
+            SideBySideStyle::Aligned => "vscode",
+        }
+    }
+
+    fn parse(s: &str) -> Option<SideBySideStyle> {
+        match s {
+            "classic" => Some(SideBySideStyle::Classic),
+            "vscode" | "aligned" => Some(SideBySideStyle::Aligned),
+            _ => None,
+        }
+    }
+}
+
 /// What to do with the unchanged parts of a file in a diff.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Unchanged {
@@ -100,6 +142,7 @@ pub const TAB_CHOICES: [u8; 3] = [2, 4, 8];
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub diff_layout: DiffLayout,
+    pub side_by_side_style: SideBySideStyle,
     pub unchanged: Unchanged,
     pub ignore_whitespace: bool,
     pub context_lines: u8,
@@ -116,6 +159,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             diff_layout: DiffLayout::Unified,
+            side_by_side_style: SideBySideStyle::Classic,
             unchanged: Unchanged::Fold,
             ignore_whitespace: false,
             context_lines: 3,
@@ -149,6 +193,11 @@ impl Settings {
                 "diff_layout" => {
                     if let Some(l) = DiffLayout::parse(v) {
                         s.diff_layout = l;
+                    }
+                }
+                "side_by_side_style" => {
+                    if let Some(st) = SideBySideStyle::parse(v) {
+                        s.side_by_side_style = st;
                     }
                 }
                 "unchanged_lines" => {
@@ -185,6 +234,7 @@ impl Settings {
         let mut text = format!(
             "# cGit settings (edited from the Settings tab)\n\
              diff_layout = {}\n\
+             side_by_side_style = {}\n\
              unchanged_lines = {}\n\
              ignore_whitespace = {}\n\
              context_lines = {}\n\
@@ -192,6 +242,7 @@ impl Settings {
              syntax_theme = {}\n\
              mouse = {}\n",
             self.diff_layout.key(),
+            self.side_by_side_style.key(),
             self.unchanged.key(),
             self.ignore_whitespace,
             self.context_lines,
@@ -237,6 +288,7 @@ mod tests {
     fn round_trips_through_text() {
         let s = Settings {
             diff_layout: DiffLayout::SideBySide,
+            side_by_side_style: SideBySideStyle::Aligned,
             unchanged: Unchanged::Full,
             ignore_whitespace: true,
             context_lines: 8,
@@ -256,6 +308,20 @@ mod tests {
     #[test]
     fn default_settings_write_no_pane_sizes() {
         assert!(!Settings::default().serialize().contains("split_"));
+    }
+
+    #[test]
+    fn the_side_by_side_style_defaults_to_classic_and_ignores_junk() {
+        assert_eq!(
+            Settings::default().side_by_side_style,
+            SideBySideStyle::Classic
+        );
+        for value in ["vscode", "aligned"] {
+            let s = Settings::parse(&format!("side_by_side_style = {value}"));
+            assert_eq!(s.side_by_side_style, SideBySideStyle::Aligned);
+        }
+        let s = Settings::parse("side_by_side_style = fancy");
+        assert_eq!(s.side_by_side_style, SideBySideStyle::Classic);
     }
 
     #[test]

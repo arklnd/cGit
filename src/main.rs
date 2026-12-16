@@ -1,4 +1,5 @@
 mod action;
+mod align;
 mod app;
 mod cache;
 mod diffview;

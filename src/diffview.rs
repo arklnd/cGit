@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
@@ -12,7 +14,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
-use crate::align;
 use crate::git::diff::{Diff, LineKind};
 use crate::hits::{Hit, Hits, Pane};
 use crate::listview::{draw_hscrollbar, draw_scrollbar};
@@ -20,6 +21,7 @@ use crate::settings::{DiffLayout, SideBySideOpts, Unchanged};
 use crate::syntax::{self, LineTokens};
 use crate::theme;
 use crate::util::{slice_width, width};
+use crate::vsdiff;
 
 /// Below this width two columns would be unreadable, so the unified layout is used instead.
 pub const MIN_SIDE_BY_SIDE_WIDTH: usize = 70;
@@ -87,14 +89,27 @@ impl SbsRow {
     }
 }
 
+/// The most time all the blocks of one diff may take to be laid out, and any one block. The work
+/// runs on the thread that draws, so a block that needs more (a whole file rewritten) is laid out
+/// in the coarser way VS Code falls back to when its time is up.
+const LAYOUT_BUDGET: Duration = Duration::from_millis(400);
+const BLOCK_BUDGET: Duration = Duration::from_millis(120);
+
+/// The characters of lines that changed, by diff line (see `build_rows`).
+type Marks = HashMap<usize, Vec<Range<usize>>>;
+
 /// Lay a diff out in two columns: runs of removed lines are paired with the added lines
 /// that replace them, the surplus on either side is left blank on the other.
 ///
-/// Without `align` they are paired in the order they come. With it, matching lines share a row
-/// first (see `align::align_lines`) and only what lies between them is paired by position.
-pub fn build_rows(diff: &Diff, align: bool) -> Vec<SbsRow> {
+/// Without `align` they are paired in the order they come. With it the pairing is VS Code's (see
+/// `vsdiff`): lines that are the same apart from indentation share a row and what lies between
+/// them is laid out where the character diff says the two texts line up again. With `words` the
+/// result also says which characters of each line changed.
+pub fn build_rows(diff: &Diff, align: bool, words: bool) -> (Vec<SbsRow>, Marks) {
     let lines = &diff.lines;
     let mut rows = Vec::with_capacity(lines.len());
+    let mut marks = Marks::new();
+    let deadline = Instant::now() + LAYOUT_BUDGET;
     let mut i = 0;
     while i < lines.len() {
         match lines[i].kind {
@@ -128,22 +143,55 @@ pub fn build_rows(diff: &Diff, align: bool) -> Vec<SbsRow> {
                     adds.push(i);
                     i += 1;
                 }
-                if align {
-                    let text = |idx: &usize| lines[*idx].raw.get(1..).unwrap_or("");
+                let left = deadline.saturating_duration_since(Instant::now());
+                let block = if (align || words)
+                    && !dels.is_empty()
+                    && !adds.is_empty()
+                    && !left.is_zero()
+                {
+                    let text = |idx: &usize| {
+                        lines[*idx]
+                            .raw
+                            .get(1..)
+                            .unwrap_or("")
+                            .trim_end_matches('\r')
+                    };
                     let old: Vec<&str> = dels.iter().map(text).collect();
                     let new: Vec<&str> = adds.iter().map(text).collect();
-                    for (d, a) in align::align_lines(&old, &new) {
-                        rows.push(SbsRow::Pair(d.map(|k| dels[k]), a.map(|k| adds[k])));
-                    }
+                    vsdiff::diff_block(&old, &new, left.min(BLOCK_BUDGET))
                 } else {
-                    for k in 0..dels.len().max(adds.len()) {
-                        rows.push(SbsRow::Pair(dels.get(k).copied(), adds.get(k).copied()));
+                    None
+                };
+                if let Some(block) = &block
+                    && words
+                {
+                    for (idx, m) in dels.iter().zip(&block.old_marks) {
+                        if !m.is_empty() {
+                            marks.insert(*idx, m.clone());
+                        }
+                    }
+                    for (idx, m) in adds.iter().zip(&block.new_marks) {
+                        if !m.is_empty() {
+                            marks.insert(*idx, m.clone());
+                        }
+                    }
+                }
+                match block {
+                    Some(block) if align => {
+                        for (d, a) in block.rows {
+                            rows.push(SbsRow::Pair(d.map(|k| dels[k]), a.map(|k| adds[k])));
+                        }
+                    }
+                    _ => {
+                        for k in 0..dels.len().max(adds.len()) {
+                            rows.push(SbsRow::Pair(dels.get(k).copied(), adds.get(k).copied()));
+                        }
                     }
                 }
             }
         }
     }
-    rows
+    (rows, marks)
 }
 
 /// A key per row that never decreases, so a diff line can be looked up with a binary search.
@@ -203,6 +251,8 @@ pub struct DiffView {
     rows: Vec<SbsRow>,
     /// `row_keys` of `rows`.
     keys: Vec<usize>,
+    /// The characters to highlight, by diff line.
+    marks: Marks,
     /// The side-by-side switches of the last render. `rows` was built for `sbs.align`.
     sbs: SideBySideOpts,
     /// Which layout the last render used; decides what `scroll` counts.
@@ -239,6 +289,7 @@ impl DiffView {
         self.diff = Diff::default();
         self.rows.clear();
         self.keys.clear();
+        self.marks.clear();
         self.hl.key = None;
         self.hl.tokens = None;
         self.hl.job = None;
@@ -255,14 +306,15 @@ impl DiffView {
     }
 
     fn rebuild_rows(&mut self) {
-        self.rows = build_rows(&self.diff, self.sbs.align);
+        (self.rows, self.marks) = build_rows(&self.diff, self.sbs.align, self.sbs.words);
         self.keys = row_keys(&self.rows);
     }
 
-    /// Take over the side-by-side switches. Only `align` changes which lines share a row; when
-    /// it flips, the same diff line stays at the top of the view.
+    /// Take over the side-by-side switches. `align` changes which lines share a row and `words`
+    /// is worked out together with the rows; when either flips, the rows are laid out again and
+    /// the same diff line stays at the top of the view.
     fn set_side_by_side(&mut self, sbs: SideBySideOpts) {
-        let repair = sbs.align != self.sbs.align;
+        let repair = sbs.align != self.sbs.align || sbs.words != self.sbs.words;
         let top = self.to_line(self.scroll);
         self.sbs = sbs;
         if repair {
@@ -855,7 +907,6 @@ fn cell(
     left: bool,
     cell_w: usize,
     tab: usize,
-    marks: &[Range<usize>],
 ) -> Vec<Span<'static>> {
     let Some(idx) = idx else {
         return vec![if view.sbs.hatch {
@@ -893,11 +944,17 @@ fn cell(
             theme::muted().patch(bg_style),
         )]
     };
+    let body = l.raw.get(1..).unwrap_or("");
     let pieces = match view.tokens_for(idx) {
         Some(tokens) => token_pieces(tokens, tab),
-        None => vec![(style, clean(l.raw.get(1..).unwrap_or(""), tab))],
+        None => vec![(style, clean(body, tab))],
     };
-    let part = slice_styled(&mark_pieces(pieces, marks, strong), view.hscroll, text_w);
+    let marks = view
+        .marks
+        .get(&idx)
+        .map(|m| expand_tabs(m, body, tab))
+        .unwrap_or_default();
+    let part = slice_styled(&mark_pieces(pieces, &marks, strong), view.hscroll, text_w);
     let shown: usize = part.iter().map(|s| width(&s.content)).sum();
     // the line's own tint sits underneath, so a highlighted word keeps its stronger one
     spans.extend(
@@ -941,23 +998,21 @@ pub fn mark_pieces(
     out
 }
 
-/// The words that differ between a removed line and the added line facing it, as stretches of
-/// characters of each line's text.
-fn word_marks(
-    view: &DiffView,
-    old: Option<usize>,
-    new: Option<usize>,
-    tab: usize,
-) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
-    let (Some(old), Some(new)) = (old, new) else {
-        return Default::default();
-    };
-    let (old, new) = (&view.diff.lines[old], &view.diff.lines[new]);
-    if old.kind != LineKind::Del || new.kind != LineKind::Add {
-        return Default::default();
+/// `marks` (positions in the characters of `raw`) as positions in `clean(raw, tab)`, where every
+/// tab is `tab` columns wide.
+fn expand_tabs(marks: &[Range<usize>], raw: &str, tab: usize) -> Vec<Range<usize>> {
+    if tab == 1 || !raw.contains('\t') {
+        return marks.to_vec();
     }
-    let text = |raw: &str| clean(raw.get(1..).unwrap_or(""), tab);
-    align::word_changes(&text(&old.raw), &text(&new.raw))
+    let mut at = Vec::with_capacity(raw.len() + 1);
+    let mut column = 0;
+    for c in raw.trim_end_matches('\r').chars() {
+        at.push(column);
+        column += if c == '\t' { tab } else { 1 };
+    }
+    at.push(column);
+    let to = |i: usize| at[i.min(at.len() - 1)];
+    marks.iter().map(|r| to(r.start)..to(r.end)).collect()
 }
 
 fn side_by_side_lines(view: &DiffView, w: usize, focused: bool, tab: usize) -> Vec<Line<'static>> {
@@ -986,14 +1041,9 @@ fn side_by_side_lines(view: &DiffView, w: usize, focused: bool, tab: usize) -> V
                 spans.push(Span::styled(text, style));
             }
             SbsRow::Pair(l, r) => {
-                let (old_marks, new_marks) = if view.sbs.words {
-                    word_marks(view, l, r, tab)
-                } else {
-                    Default::default()
-                };
-                spans.extend(cell(view, l, true, left_w, tab, &old_marks));
+                spans.extend(cell(view, l, true, left_w, tab));
                 spans.push(Span::styled("│", theme::muted()));
-                spans.extend(cell(view, r, false, right_w, tab, &new_marks));
+                spans.extend(cell(view, r, false, right_w, tab));
             }
         }
         out.push(Line::from(spans));
@@ -1064,7 +1114,7 @@ index 111..222 100644
     #[test]
     fn rows_pair_removed_and_added_lines() {
         let diff = Diff::parse(CHANGE);
-        let rows = build_rows(&diff, false);
+        let rows = build_rows(&diff, false, false).0;
         let text = |i: Option<usize>| i.map(|i| diff.lines[i].raw.clone());
         let pairs: Vec<(Option<String>, Option<String>)> = rows
             .iter()
@@ -1304,7 +1354,7 @@ index 111..222 100644
         let diff = Diff::parse(REINDENT);
         // lines 4..=9 are the removed ones, 10..=12 the added ones
         assert_eq!(
-            pairs(&build_rows(&diff, true)),
+            pairs(&build_rows(&diff, true, false).0),
             vec![
                 (Some(4), Some(10)),
                 (Some(5), None),
@@ -1315,7 +1365,7 @@ index 111..222 100644
             ]
         );
         assert_eq!(
-            pairs(&build_rows(&diff, false)),
+            pairs(&build_rows(&diff, false, false).0),
             vec![
                 (Some(4), Some(10)),
                 (Some(5), Some(11)),
@@ -1444,10 +1494,17 @@ index 111..222 100644
         assert!(rows.iter().any(|r| r.matches("match a with").count() == 2));
         assert!(rows.iter().any(|r| r.contains('╱')));
         assert!(rows.iter().any(|r| r.contains("5- ") && r.contains("2+ ")));
+        // VS Code highlights what is really new: the deleted `let apps =` is marked, while
+        // `(a: string list)` already was in the old text (on other lines) and is not
+        assert_eq!(
+            style_of(&term, "4- ", "let apps").bg,
+            Some(theme::DEL_BG_STRONG),
+            "the deleted words are highlighted"
+        );
         assert_eq!(
             style_of(&term, "1+ let build", "(a: string list)").bg,
-            Some(theme::ADD_BG_STRONG),
-            "the inserted words are highlighted"
+            Some(theme::ADD_BG),
+            "words that only moved are not"
         );
     }
 

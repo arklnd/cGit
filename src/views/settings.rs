@@ -6,7 +6,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{ListItem, Paragraph, Wrap};
 
 use crate::action::{Action, GitCmd};
-use crate::align;
 use crate::app::{App, Tab};
 use crate::diffview;
 use crate::git::BranchKind;
@@ -22,6 +21,7 @@ use crate::syntax;
 use crate::theme;
 use crate::util::{shorten_left, truncate, width};
 use crate::views::{pane_block, title};
+use crate::vsdiff;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
@@ -698,12 +698,12 @@ fn sbs_preview(opts: SideBySideOpts) -> Vec<Line<'static>> {
     const W: usize = 13;
     let old = ["let a = 1;", "let b = 2;", "let c = 3;"];
     let new = ["let b = 20;", "let c = 3;"];
-    let rows: Vec<(Option<usize>, Option<usize>)> = if opts.align {
-        align::align_lines(&old, &new)
-    } else {
-        (0..old.len().max(new.len()))
+    let block = vsdiff::diff_block(&old, &new, std::time::Duration::from_millis(50));
+    let rows: Vec<(Option<usize>, Option<usize>)> = match &block {
+        Some(block) if opts.align => block.rows.clone(),
+        _ => (0..old.len().max(new.len()))
             .map(|k| ((k < old.len()).then_some(k), (k < new.len()).then_some(k)))
-            .collect()
+            .collect(),
     };
     let side = |text: Option<&str>, marks: &[std::ops::Range<usize>], add: bool| {
         let Some(text) = text else {
@@ -741,10 +741,14 @@ fn sbs_preview(opts: SideBySideOpts) -> Vec<Line<'static>> {
     };
     rows.into_iter()
         .map(|(o, n)| {
-            let (old_marks, new_marks) = match (o, n) {
-                (Some(o), Some(n)) if opts.words => align::word_changes(old[o], new[n]),
-                _ => Default::default(),
+            let marks = |marks: Option<&Vec<Vec<std::ops::Range<usize>>>>, i: Option<usize>| match (
+                marks, i,
+            ) {
+                (Some(marks), Some(i)) if opts.words => marks[i].clone(),
+                _ => Vec::new(),
             };
+            let old_marks = marks(block.as_ref().map(|b| &b.old_marks), o);
+            let new_marks = marks(block.as_ref().map(|b| &b.new_marks), n);
             let mut spans = vec![Span::raw("  ")];
             spans.extend(side(o.map(|i| old[i]), &old_marks, false));
             spans.push(Span::styled("│", theme::muted()));
@@ -851,7 +855,7 @@ fn draw_details(app: &App, f: &mut Frame, area: Rect) {
             let (name, what) = match row {
                 Row::AlignLines => (
                     "Align lines",
-                    "Lines that say the same (ignoring indentation) share a row, so a re-indented block, or lines added or removed inside it, do not push the two sides apart. Off: removed and added lines face each other in the order they come.",
+                    "Lines are laid out the way VS Code does it: lines that say the same (ignoring indentation) share a row, so a re-indented block, or lines added or removed inside it, do not push the two sides apart. Off: removed and added lines face each other in the order they come.",
                 ),
                 Row::HatchGaps => (
                     "Hatched gaps",
@@ -859,7 +863,7 @@ fn draw_details(app: &App, f: &mut Frame, area: Rect) {
                 ),
                 Row::HighlightWords => (
                     "Word highlights",
-                    "Inside a line and the one facing it, the words that changed get a stronger background. Lines that have almost nothing in common are left alone.",
+                    "The characters that changed get a stronger background, worked out the way VS Code does it: a changed letter marks its whole word, and words that only moved or were re-indented are not marked. Lines that were only added or only removed are tinted as a whole.",
                 ),
                 _ => (
                     "+/- markers",

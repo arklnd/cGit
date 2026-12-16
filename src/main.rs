@@ -1,5 +1,4 @@
 mod action;
-mod align;
 mod app;
 mod cache;
 mod diffview;
@@ -21,6 +20,10 @@ mod theme;
 mod ui;
 mod util;
 mod views;
+mod vsdiff;
+#[cfg(test)]
+#[rustfmt::skip]
+mod vsdiff_cases;
 
 use std::io;
 use std::path::PathBuf;

@@ -42,8 +42,8 @@ Interface* if you prefer selecting text with the terminal; Shift+drag selects wh
 |---|---|
 | **click** | select a row · switch tab · focus a pane · pick the hunk under the pointer in a diff |
 | **double-click** | stage/unstage a file · zoom a commit · switch to a branch · open a conflicted file · edit a setting |
-| **wheel** | scroll the list or diff under the pointer without moving the selection (Shift+wheel scrolls diffs sideways) |
-| **scrollbar** | every list, diff, conflict document and long popup has one on its right edge: click to jump, drag to scroll |
+| **wheel** | scroll the list or diff under the pointer without moving the selection (Shift+wheel or Alt+wheel scrolls diffs sideways) |
+| **scrollbar** | every list, diff, conflict document and long popup has one on its right edge: click to jump, drag to scroll. A diff with lines wider than the pane gets a second one on its bottom edge for scrolling sideways (with the keyboard: `←` `→` while the diff is focused) |
 | **border between panes** | drag it to resize (the list and the diff, the history graph and the commit, the file list and its diff); double-click it to reset that pane |
 | **diff header** | click `w unified` / `z folded` to change the global diff options (the same as pressing `w` / `z`) |
 | **popups** | click an item in the branch switcher or a menu; click outside a list popup to dismiss it |

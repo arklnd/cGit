@@ -275,6 +275,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ],
             changes::Focus::Diff => vec![
                 ("j/k", "scroll"),
+                ("←/→", "sideways"),
                 ("n/N", "hunk"),
                 ("Space", "stage hunk"),
                 ("a/u", "whole file"),
@@ -294,7 +295,12 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("R", "reset"),
             ],
             history::Focus::Files => vec![("j/k", "file"), ("Tab", "diff"), ("Esc", "back")],
-            history::Focus::Diff => vec![("j/k", "scroll"), ("n/N", "hunk"), ("Esc", "back")],
+            history::Focus::Diff => vec![
+                ("j/k", "scroll"),
+                ("←/→", "sideways"),
+                ("n/N", "hunk"),
+                ("Esc", "back"),
+            ],
         },
         Tab::Branches => vec![
             ("Enter", "switch"),
@@ -313,7 +319,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("d", "drop"),
                 ("B", "branch"),
             ],
-            stashes::Focus::Diff => vec![("j/k", "scroll"), ("Esc", "back")],
+            stashes::Focus::Diff => vec![("j/k", "scroll"), ("←/→", "sideways"), ("Esc", "back")],
         },
         Tab::Settings => vec![
             ("Enter", "edit/toggle"),

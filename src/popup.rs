@@ -503,11 +503,11 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "wheel",
-                "scroll the list or diff under the pointer (Shift+wheel: sideways)",
+                "scroll the list or diff under the pointer (Shift+wheel or Alt+wheel: sideways)",
             ),
             (
                 "scrollbar",
-                "click or drag the bar on the right edge of any list or diff",
+                "click or drag the bar on the right edge of any list or diff, and on the bottom edge of a diff with long lines",
             ),
             (
                 "diff header",
@@ -529,7 +529,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "Enter / l",
-                "focus diff: j/k scroll, n/N hunk, Space stage hunk, a / u stage / unstage the whole file, d discard hunk",
+                "focus diff: j/k scroll, ← → sideways, n/N hunk, Space stage hunk, a / u stage / unstage the whole file, d discard hunk",
             ),
             (
                 "c",

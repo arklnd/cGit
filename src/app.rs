@@ -11,7 +11,7 @@ use crate::action::{Action, GitCmd};
 use crate::diffview::ViewOpts;
 use crate::git::status::{Status, parse_status};
 use crate::git::{Branch, DiffOpts, Git, RepoState, Stash};
-use crate::hits::{Hits, Pane};
+use crate::hits::{Hit, Hits, Pane};
 use crate::jobs::{JobResult, Jobs};
 use crate::panes::{Axis, Divider, Resize};
 use crate::popup::{
@@ -142,7 +142,7 @@ pub struct App {
     /// Clickable regions of the last frame.
     pub hits: Hits,
     /// The scrollbar being dragged with the mouse.
-    pub drag: Option<(Pane, Rect)>,
+    pub drag: Option<(Hit, Rect)>,
     pub last_click: Option<(Instant, Pane, usize)>,
     /// The divider being dragged with the mouse.
     pub resizing: Option<Resize>,

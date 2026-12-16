@@ -10,7 +10,7 @@ use ratatui::crossterm::event::{
 };
 
 use crate::app::App;
-use crate::hits::{Hit, Pane, track_ratio};
+use crate::hits::{Hit, Pane, track_ratio, track_ratio_x};
 use crate::views;
 
 pub const DOUBLE_CLICK: Duration = Duration::from_millis(450);
@@ -48,7 +48,7 @@ impl App {
         let top = self.hits.at(x, y);
         // the seam between two panes (a scrollbar that sits on it keeps its own clicks)
         if let Some((d, geom)) = self.hits.divider_at(x, y)
-            && !matches!(top, Some((_, Hit::Bar(_))))
+            && !matches!(top, Some((_, Hit::Bar(_) | Hit::HBar(_))))
         {
             self.grab_divider(d, geom, x, y);
             return;
@@ -70,8 +70,12 @@ impl App {
             Hit::Layout => self.toggle_diff_layout(),
             Hit::Unchanged => self.toggle_unchanged(),
             Hit::Bar(pane) => {
-                self.drag = Some((pane, rect));
+                self.drag = Some((hit, rect));
                 self.scroll_to(pane, track_ratio(rect, y));
+            }
+            Hit::HBar(pane) => {
+                self.drag = Some((hit, rect));
+                self.hscroll_to(pane, track_ratio_x(rect, x));
             }
             Hit::Row(pane, index) => self.click_row(pane, index),
             Hit::Area(pane) => self.click_area(pane, y),
@@ -79,8 +83,10 @@ impl App {
     }
 
     fn mouse_drag(&mut self, x: u16, y: u16) {
-        if let Some((pane, track)) = self.drag {
-            self.scroll_to(pane, track_ratio(track, y));
+        match self.drag {
+            Some((Hit::Bar(pane), track)) => self.scroll_to(pane, track_ratio(track, y)),
+            Some((Hit::HBar(pane), track)) => self.hscroll_to(pane, track_ratio_x(track, x)),
+            _ => {}
         }
         self.drag_divider(x, y);
     }
@@ -226,12 +232,23 @@ impl App {
         }
     }
 
+    /// Move a diff sideways to `ratio` (0.0 left .. 1.0 right): sideways scrollbar click or drag.
+    fn hscroll_to(&mut self, pane: Pane, ratio: f64) {
+        match pane {
+            Pane::ChangesDiff => self.changes.diff.set_hscroll_ratio(ratio),
+            Pane::HistoryDiff => self.history.diff.set_hscroll_ratio(ratio),
+            Pane::StashDiff => self.stash_view.diff.set_hscroll_ratio(ratio),
+            _ => {}
+        }
+    }
+
     fn mouse_wheel(&mut self, x: u16, y: u16, delta: isize, mods: KeyModifiers) {
         let Some((_, hit)) = self.hits.at(x, y) else {
             return;
         };
         let Some(pane) = hit.pane() else { return };
-        if mods.contains(KeyModifiers::SHIFT) {
+        // terminals often keep Shift+wheel for themselves, so Alt+wheel does the same
+        if mods.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) {
             self.mouse_hscroll(x, y, delta * 2);
             return;
         }
@@ -384,6 +401,24 @@ mod tests {
         }
         let app = App::new(r.git.clone());
         (r, app)
+    }
+
+    /// Put a line much wider than any diff pane at the top of `a.txt`, so there is text to scroll to.
+    fn add_wide_line(app: &mut App) {
+        let path = app.git.root.join("a.txt");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{}ZZEND\n{text}", "wide ".repeat(80))).unwrap();
+        app.refresh_all();
+    }
+
+    fn select_a_txt(app: &mut App) {
+        app.changes.selected = app
+            .changes
+            .items
+            .iter()
+            .position(|i| i.path == "a.txt")
+            .unwrap();
+        app.sync();
     }
 
     #[test]
@@ -609,6 +644,7 @@ mod tests {
     #[test]
     fn wheel_over_a_diff_scrolls_it_and_shift_wheel_goes_sideways() {
         let (_r, mut app) = busy_repo();
+        add_wide_line(&mut app);
         app.changes.selected = app
             .changes
             .items
@@ -655,6 +691,98 @@ mod tests {
             KeyModifiers::NONE,
         );
         assert_eq!(app.changes.diff.scroll, 0);
+    }
+
+    #[test]
+    fn a_long_line_gets_a_sideways_scrollbar_that_can_be_clicked_and_dragged() {
+        let (_r, mut app) = busy_repo();
+        select_a_txt(&mut app);
+        draw(&mut app, 120, 14);
+        assert!(
+            app.hits.find(Hit::HBar(Pane::ChangesDiff)).is_none(),
+            "nothing is cut off yet, so no bar"
+        );
+        let shown = app.changes.diff.max_hscroll;
+        assert_eq!(shown, 0);
+
+        add_wide_line(&mut app);
+        select_a_txt(&mut app);
+        draw(&mut app, 120, 14);
+        let bar = at(&app, Hit::HBar(Pane::ChangesDiff));
+        let diff = at(&app, Hit::Area(Pane::ChangesDiff));
+        assert_eq!(bar.y, diff.y + diff.height - 1, "on the bottom border");
+        assert!(app.changes.diff.max_hscroll > 100, "the line is 400 wide");
+
+        // a click at the right end jumps to the end, at the left end back to the start
+        assert!(!draw(&mut app, 120, 14).contains("ZZEND"));
+        click_at(&mut app, bar.x + bar.width - 1, bar.y);
+        assert_eq!(app.changes.diff.hscroll, app.changes.diff.max_hscroll);
+        let screen = draw(&mut app, 120, 14);
+        assert!(
+            screen.contains("wide ZZEND"),
+            "the end of the line is visible:\n{screen}"
+        );
+        click_at(&mut app, bar.x, bar.y);
+        assert_eq!(app.changes.diff.hscroll, 0);
+
+        // dragging follows the pointer, also when it leaves the track
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            bar.x,
+            bar.y,
+            KeyModifiers::NONE,
+        );
+        assert!(app.drag.is_some(), "the bar was grabbed");
+        drag(&mut app, bar.x + bar.width / 2, bar.y - 3);
+        let half = app.changes.diff.hscroll;
+        let max = app.changes.diff.max_hscroll;
+        assert!(half > 0 && half < max, "{half} of {max}");
+        drag(&mut app, bar.x + bar.width + 10, bar.y);
+        assert_eq!(app.changes.diff.hscroll, max);
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            bar.x,
+            bar.y,
+            KeyModifiers::NONE,
+        );
+        assert!(app.drag.is_none());
+    }
+
+    #[test]
+    fn sideways_scrolling_stops_at_the_end_of_the_text() {
+        let (_r, mut app) = busy_repo();
+        add_wide_line(&mut app);
+        select_a_txt(&mut app);
+        draw(&mut app, 120, 14);
+        let diff = at(&app, Hit::Area(Pane::ChangesDiff));
+        // Alt+wheel works where the terminal keeps Shift+wheel for itself
+        for _ in 0..200 {
+            mouse(
+                &mut app,
+                MouseEventKind::ScrollDown,
+                diff.x + 2,
+                diff.y + 2,
+                KeyModifiers::ALT,
+            );
+        }
+        let max = app.changes.diff.max_hscroll;
+        assert!(max > 0);
+        assert_eq!(
+            app.changes.diff.hscroll, max,
+            "no scrolling into blank space"
+        );
+        for _ in 0..200 {
+            mouse(
+                &mut app,
+                MouseEventKind::ScrollLeft,
+                diff.x + 2,
+                diff.y + 2,
+                KeyModifiers::NONE,
+            );
+        }
+        assert_eq!(app.changes.diff.hscroll, 0);
     }
 
     #[test]

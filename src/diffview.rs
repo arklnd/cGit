@@ -13,7 +13,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::git::diff::{Diff, LineKind};
 use crate::hits::{Hit, Hits, Pane};
-use crate::listview::draw_scrollbar;
+use crate::listview::{draw_hscrollbar, draw_scrollbar};
 use crate::settings::{DiffLayout, Unchanged};
 use crate::syntax::{self, LineTokens};
 use crate::theme;
@@ -130,12 +130,31 @@ pub fn build_rows(diff: &Diff) -> Vec<SbsRow> {
     rows
 }
 
+/// Columns taken by the line numbers before the text: `NNNN NNNN ` in the unified layout and
+/// `NNNN ` in each column of the side-by-side layout.
+const UNIFIED_GUTTER: usize = 10;
+const CELL_GUTTER: usize = 5;
+
+/// The widest lines of a diff, in columns, with tabs expanded.
+#[derive(Clone, Copy, Default)]
+struct Widest {
+    /// Lines that carry line numbers (added, removed and unchanged ones), marker included.
+    body: usize,
+    /// Headers, which use the whole width.
+    plain: usize,
+}
+
+type WidestKey = (u64, usize);
+
 #[derive(Default)]
 pub struct DiffView {
     pub diff: Diff,
     /// Top row. Counts diff lines in the unified layout and display rows in side-by-side.
     pub scroll: usize,
+    /// Columns the text is scrolled to the left.
     pub hscroll: usize,
+    /// How far `hscroll` can go: what the last render found of the widest line that is cut off.
+    pub max_hscroll: usize,
     /// Selected hunk (for navigation and hunk staging).
     pub hunk: usize,
     /// Viewport size of the last render.
@@ -152,6 +171,7 @@ pub struct DiffView {
     shown_side_by_side: bool,
     /// Identifies the current text (and how it is grouped) for the highlight cache.
     content: u64,
+    widest: Option<(WidestKey, Widest)>,
     hl: Highlight,
 }
 
@@ -186,6 +206,7 @@ impl DiffView {
         self.message = Some(msg.into());
         self.scroll = 0;
         self.hscroll = 0;
+        self.max_hscroll = 0;
         self.hunk = 0;
     }
 
@@ -254,7 +275,43 @@ impl DiffView {
     }
 
     pub fn hscroll_by(&mut self, delta: isize) {
-        self.hscroll = (self.hscroll as isize + delta).max(0) as usize;
+        self.hscroll = (self.hscroll as isize + delta).clamp(0, self.max_hscroll as isize) as usize;
+    }
+
+    /// Jump to a position given as 0.0 (left) .. 1.0 (right), e.g. from the sideways scrollbar.
+    pub fn set_hscroll_ratio(&mut self, ratio: f64) {
+        self.hscroll = (ratio.clamp(0.0, 1.0) * self.max_hscroll as f64).round() as usize;
+    }
+
+    /// How far the text can scroll sideways, and how many columns of text show at once.
+    ///
+    /// Scrolling moves the text but not the line numbers, so the range is what the widest line
+    /// needs beyond the room it has left of the gutter.
+    fn sideways_range(&mut self, split: bool, w: usize, tab: usize) -> (usize, usize) {
+        let key = (self.content, tab);
+        let widest = match self.widest {
+            Some((k, widest)) if k == key => widest,
+            _ => {
+                let widest = measure(self, tab);
+                self.widest = Some((key, widest));
+                widest
+            }
+        };
+        let (body_room, body_widest) = if split {
+            // the left column is the narrower one, and the +/- marker is not drawn there
+            let left = w.saturating_sub(2) / 2;
+            (
+                left.saturating_sub(CELL_GUTTER),
+                widest.body.saturating_sub(1),
+            )
+        } else {
+            (w.saturating_sub(1 + UNIFIED_GUTTER), widest.body)
+        };
+        let plain_room = w.saturating_sub(1);
+        let max = body_widest
+            .saturating_sub(body_room)
+            .max(widest.plain.saturating_sub(plain_room));
+        (max, body_room)
     }
 
     fn sync_hunk_to_scroll(&mut self) {
@@ -475,6 +532,8 @@ pub fn render(
     }
 
     if view.diff.is_empty() {
+        view.max_hscroll = 0;
+        view.hscroll = 0;
         let msg = view
             .message
             .clone()
@@ -494,6 +553,9 @@ pub fn render(
     }
 
     view.scroll = view.scroll.min(view.max_scroll());
+    let (max_hscroll, text_room) = view.sideways_range(want_split, view.width, opts.tab_width);
+    view.max_hscroll = max_hscroll;
+    view.hscroll = view.hscroll.min(max_hscroll);
     view.update_highlight(opts.syntax);
     let lines = if view.shown_side_by_side {
         side_by_side_lines(view, inner.width as usize, focused, opts.tab_width)
@@ -509,6 +571,15 @@ pub fn render(
         view.display_len(),
         view.height,
         view.scroll,
+    );
+    draw_hscrollbar(
+        f,
+        hits,
+        pane,
+        area,
+        max_hscroll + text_room,
+        text_room,
+        view.hscroll,
     );
 }
 
@@ -562,6 +633,38 @@ fn draw_chips(
 
 fn clean(raw: &str, tab: usize) -> String {
     raw.trim_end_matches('\r').replace('\t', &" ".repeat(tab))
+}
+
+/// Columns `clean(raw, tab)` takes, without building the string.
+fn clean_width(raw: &str, tab: usize) -> usize {
+    raw.trim_end_matches('\r')
+        .chars()
+        .map(|c| {
+            if c == '\t' {
+                tab
+            } else {
+                c.width().unwrap_or(0)
+            }
+        })
+        .sum()
+}
+
+fn measure(view: &DiffView, tab: usize) -> Widest {
+    let mut widest = Widest::default();
+    for (idx, l) in view.diff.lines.iter().enumerate() {
+        let w = clean_width(&l.raw, tab);
+        match l.kind {
+            LineKind::Add | LineKind::Del | LineKind::Context => widest.body = widest.body.max(w),
+            _ => {
+                let note = match l.kind {
+                    LineKind::Hunk => fold_note(view, idx).map_or(0, |n| width(&n)),
+                    _ => 0,
+                };
+                widest.plain = widest.plain.max(w + note);
+            }
+        }
+    }
+    widest
 }
 
 /// The part of a coloured line that is visible: `take` columns starting at column `skip`.
@@ -930,6 +1033,101 @@ index 111..222 100644
         screen(&draw_term(view, w, layout, None))
     }
 
+    /// A diff whose removed line is 153 columns wide and ends in `END`.
+    fn wide_diff() -> DiffView {
+        let text = format!(
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n a\n-{}END\n+short\n",
+            "x".repeat(150)
+        );
+        let mut v = DiffView::default();
+        v.set_text(&text, false);
+        v
+    }
+
+    #[test]
+    fn the_sideways_range_ends_exactly_where_the_longest_line_does() {
+        for (w, layout) in [(60, DiffLayout::Unified), (110, DiffLayout::SideBySide)] {
+            let mut v = wide_diff();
+            draw(&mut v, w, layout);
+            assert_eq!(v.is_side_by_side(), layout == DiffLayout::SideBySide);
+            let max = v.max_hscroll;
+            assert!(max > 80, "{layout:?}: {max}");
+
+            v.hscroll = max;
+            let rows = draw(&mut v, w, layout);
+            assert!(
+                rows.iter().any(|r| r.contains("END│")),
+                "{layout:?}: the end of the line fits at the far right:\n{}",
+                rows.join("\n")
+            );
+
+            v.hscroll = max - 1;
+            let rows = draw(&mut v, w, layout);
+            assert!(
+                !rows.iter().any(|r| r.contains("END")),
+                "{layout:?}: one column less and the end is cut off"
+            );
+        }
+    }
+
+    #[test]
+    fn sideways_scrolling_cannot_leave_the_text() {
+        let mut v = wide_diff();
+        v.hscroll = 10_000;
+        draw(&mut v, 60, DiffLayout::Unified);
+        assert!(v.max_hscroll > 0);
+        assert_eq!(v.hscroll, v.max_hscroll, "a stale position is pulled back");
+
+        v.hscroll_by(1000);
+        assert_eq!(v.hscroll, v.max_hscroll);
+        v.hscroll_by(-1000);
+        assert_eq!(v.hscroll, 0);
+        v.set_hscroll_ratio(0.5);
+        assert_eq!(v.hscroll, (v.max_hscroll as f64 / 2.0).round() as usize);
+        v.set_hscroll_ratio(9.0);
+        assert_eq!(v.hscroll, v.max_hscroll);
+
+        // a narrower pane makes the range longer, a wider one shorter, down to nothing
+        let narrow = v.max_hscroll;
+        draw(&mut v, 40, DiffLayout::Unified);
+        assert!(v.max_hscroll > narrow);
+        draw(&mut v, 200, DiffLayout::Unified);
+        assert_eq!(v.max_hscroll, 0);
+        assert_eq!(v.hscroll, 0);
+    }
+
+    #[test]
+    fn the_sideways_bar_shows_only_when_a_line_is_cut_off() {
+        let on_border = |rows: &[String]| rows.last().is_some_and(|r| r.contains('█'));
+        let mut v = wide_diff();
+        assert!(on_border(&draw(&mut v, 60, DiffLayout::Unified)));
+        assert!(on_border(&draw(&mut v, 110, DiffLayout::SideBySide)));
+        assert!(!on_border(&draw(&mut v, 200, DiffLayout::Unified)));
+
+        let mut v = DiffView::default();
+        v.set_text(RUST, false);
+        assert!(!on_border(&draw(&mut v, 80, DiffLayout::Unified)));
+        assert!(on_border(&draw(&mut v, 24, DiffLayout::Unified)));
+    }
+
+    #[test]
+    fn tabs_count_as_their_expanded_width() {
+        let mut v = DiffView::default();
+        v.set_text(
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+\t\t\t\t\t\t\t\t\t\t\t\tEND\n",
+            false,
+        );
+        draw(&mut v, 40, DiffLayout::Unified);
+        let max = v.max_hscroll;
+        v.hscroll = max;
+        let rows = draw(&mut v, 40, DiffLayout::Unified);
+        assert!(
+            rows.iter().any(|r| r.contains("END│")),
+            "{}",
+            rows.join("\n")
+        );
+    }
+
     #[test]
     fn side_by_side_puts_old_and_new_on_one_row() {
         let mut v = DiffView::default();
@@ -1245,8 +1443,9 @@ index 111..222 100644
         v.set_text(RUST, false);
         for hscroll in [0, 1, 4, 9] {
             v.hscroll = hscroll;
-            let plain = screen(&draw_term(&mut v, 40, DiffLayout::Unified, None));
-            let coloured = screen(&draw_term(&mut v, 40, DiffLayout::Unified, THEME));
+            let plain = screen(&draw_term(&mut v, 24, DiffLayout::Unified, None));
+            let coloured = screen(&draw_term(&mut v, 24, DiffLayout::Unified, THEME));
+            assert_eq!(v.hscroll, hscroll, "narrow enough to need the scrolling");
             assert_eq!(coloured, plain, "hscroll {hscroll}");
         }
     }

@@ -144,6 +144,37 @@ pub fn draw_scrollbar(
     hits.add(track, Hit::Bar(pane));
 }
 
+/// A scrollbar along the bottom border of `outer`, for text wider than its viewport. `total` and
+/// `viewport` are in columns; it does nothing when everything fits.
+pub fn draw_hscrollbar(
+    f: &mut Frame,
+    hits: &mut Hits,
+    pane: Pane,
+    outer: Rect,
+    total: usize,
+    viewport: usize,
+    offset: usize,
+) {
+    if viewport == 0 || total <= viewport || outer.width < 3 || outer.height < 2 {
+        return;
+    }
+    let track = Rect::new(outer.x + 1, outer.y + outer.height - 1, outer.width - 2, 1);
+    let mut state = ScrollbarState::new(total - viewport + 1)
+        .position(offset)
+        .viewport_content_length(viewport);
+    f.render_stateful_widget(
+        Scrollbar::new(ScrollbarOrientation::HorizontalBottom)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("─"))
+            .thumb_symbol("█")
+            .style(Style::new().fg(theme::MUTED)),
+        track,
+        &mut state,
+    );
+    hits.add(track, Hit::HBar(pane));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

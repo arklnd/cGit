@@ -36,6 +36,8 @@ pub enum Hit {
     Area(Pane),
     /// The scrollbar track of a pane.
     Bar(Pane),
+    /// The sideways scrollbar track of a diff, on its bottom border.
+    HBar(Pane),
     /// The diff layout chip (unified / side-by-side) in a diff header.
     Layout,
     /// The unchanged-lines chip (folded / full file) in a diff header.
@@ -47,7 +49,7 @@ pub enum Hit {
 impl Hit {
     pub fn pane(self) -> Option<Pane> {
         match self {
-            Hit::Row(p, _) | Hit::Area(p) | Hit::Bar(p) => Some(p),
+            Hit::Row(p, _) | Hit::Area(p) | Hit::Bar(p) | Hit::HBar(p) => Some(p),
             _ => None,
         }
     }
@@ -142,4 +144,14 @@ pub fn track_ratio(track: Rect, y: u16) -> f64 {
     }
     let rel = y.saturating_sub(track.y).min(track.height - 1) as f64;
     rel / (track.height - 1) as f64
+}
+
+/// Where a click at screen column `x` lands on a sideways scrollbar track, as 0.0 (left) to
+/// 1.0 (right).
+pub fn track_ratio_x(track: Rect, x: u16) -> f64 {
+    if track.width <= 1 {
+        return 0.0;
+    }
+    let rel = x.saturating_sub(track.x).min(track.width - 1) as f64;
+    rel / (track.width - 1) as f64
 }

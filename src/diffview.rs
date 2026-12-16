@@ -16,7 +16,7 @@ use crate::align;
 use crate::git::diff::{Diff, LineKind};
 use crate::hits::{Hit, Hits, Pane};
 use crate::listview::{draw_hscrollbar, draw_scrollbar};
-use crate::settings::{DiffLayout, SideBySideStyle, Unchanged};
+use crate::settings::{DiffLayout, SideBySideOpts, Unchanged};
 use crate::syntax::{self, LineTokens};
 use crate::theme;
 use crate::util::{slice_width, width};
@@ -28,8 +28,8 @@ pub const MIN_SIDE_BY_SIDE_WIDTH: usize = 70;
 #[derive(Clone, Copy, Debug)]
 pub struct ViewOpts {
     pub layout: DiffLayout,
-    /// How the side-by-side layout pairs lines up.
-    pub side_by_side: SideBySideStyle,
+    /// Which parts of the side-by-side layout are switched on.
+    pub side_by_side: SideBySideOpts,
     pub unchanged: Unchanged,
     pub tab_width: usize,
     /// The syntax theme to colour code with; `None` shows plain text.
@@ -90,9 +90,9 @@ impl SbsRow {
 /// Lay a diff out in two columns: runs of removed lines are paired with the added lines
 /// that replace them, the surplus on either side is left blank on the other.
 ///
-/// The classic style pairs them in the order they come. The aligned style lets matching lines
-/// share a row first (see `align::align_lines`) and pairs only what lies between them.
-pub fn build_rows(diff: &Diff, style: SideBySideStyle) -> Vec<SbsRow> {
+/// Without `align` they are paired in the order they come. With it, matching lines share a row
+/// first (see `align::align_lines`) and only what lies between them is paired by position.
+pub fn build_rows(diff: &Diff, align: bool) -> Vec<SbsRow> {
     let lines = &diff.lines;
     let mut rows = Vec::with_capacity(lines.len());
     let mut i = 0;
@@ -128,19 +128,16 @@ pub fn build_rows(diff: &Diff, style: SideBySideStyle) -> Vec<SbsRow> {
                     adds.push(i);
                     i += 1;
                 }
-                match style {
-                    SideBySideStyle::Classic => {
-                        for k in 0..dels.len().max(adds.len()) {
-                            rows.push(SbsRow::Pair(dels.get(k).copied(), adds.get(k).copied()));
-                        }
+                if align {
+                    let text = |idx: &usize| lines[*idx].raw.get(1..).unwrap_or("");
+                    let old: Vec<&str> = dels.iter().map(text).collect();
+                    let new: Vec<&str> = adds.iter().map(text).collect();
+                    for (d, a) in align::align_lines(&old, &new) {
+                        rows.push(SbsRow::Pair(d.map(|k| dels[k]), a.map(|k| adds[k])));
                     }
-                    SideBySideStyle::Aligned => {
-                        let text = |idx: &usize| lines[*idx].raw.get(1..).unwrap_or("");
-                        let old: Vec<&str> = dels.iter().map(text).collect();
-                        let new: Vec<&str> = adds.iter().map(text).collect();
-                        for (d, a) in align::align_lines(&old, &new) {
-                            rows.push(SbsRow::Pair(d.map(|k| dels[k]), a.map(|k| adds[k])));
-                        }
+                } else {
+                    for k in 0..dels.len().max(adds.len()) {
+                        rows.push(SbsRow::Pair(dels.get(k).copied(), adds.get(k).copied()));
                     }
                 }
             }
@@ -150,7 +147,7 @@ pub fn build_rows(diff: &Diff, style: SideBySideStyle) -> Vec<SbsRow> {
 }
 
 /// A key per row that never decreases, so a diff line can be looked up with a binary search.
-/// Rows of the aligned style can list an added line before a removed one that comes earlier in
+/// Aligned rows can list an added line before a removed one that comes earlier in
 /// the diff, which `SbsRow::first` alone would not keep in order.
 fn row_keys(rows: &[SbsRow]) -> Vec<usize> {
     let mut top = 0;
@@ -166,8 +163,11 @@ fn row_keys(rows: &[SbsRow]) -> Vec<usize> {
 /// `NNNN ` in each column of the side-by-side layout.
 const UNIFIED_GUTTER: usize = 10;
 const CELL_GUTTER: usize = 5;
-/// The aligned style spends one more column to set the `-` / `+` marker off from the code.
-const ALIGNED_CELL_GUTTER: usize = 6;
+
+/// The gutter of a side-by-side column; the `-` / `+` marker takes one more column.
+fn cell_gutter(markers: bool) -> usize {
+    CELL_GUTTER + usize::from(markers)
+}
 
 /// The widest lines of a diff, in columns, with tabs expanded.
 #[derive(Clone, Copy, Default)]
@@ -203,8 +203,8 @@ pub struct DiffView {
     rows: Vec<SbsRow>,
     /// `row_keys` of `rows`.
     keys: Vec<usize>,
-    /// How `rows` pair lines up; follows the setting on every render.
-    style: SideBySideStyle,
+    /// The side-by-side switches of the last render. `rows` was built for `sbs.align`.
+    sbs: SideBySideOpts,
     /// Which layout the last render used; decides what `scroll` counts.
     shown_side_by_side: bool,
     /// Identifies the current text (and how it is grouped) for the highlight cache.
@@ -255,20 +255,21 @@ impl DiffView {
     }
 
     fn rebuild_rows(&mut self) {
-        self.rows = build_rows(&self.diff, self.style);
+        self.rows = build_rows(&self.diff, self.sbs.align);
         self.keys = row_keys(&self.rows);
     }
 
-    /// Pair lines up the way `style` says, keeping the same diff line at the top of the view.
-    fn set_style(&mut self, style: SideBySideStyle) {
-        if style == self.style {
-            return;
-        }
+    /// Take over the side-by-side switches. Only `align` changes which lines share a row; when
+    /// it flips, the same diff line stays at the top of the view.
+    fn set_side_by_side(&mut self, sbs: SideBySideOpts) {
+        let repair = sbs.align != self.sbs.align;
         let top = self.to_line(self.scroll);
-        self.style = style;
-        self.rebuild_rows();
-        if self.shown_side_by_side {
-            self.scroll = self.to_row(top).min(self.max_scroll());
+        self.sbs = sbs;
+        if repair {
+            self.rebuild_rows();
+            if self.shown_side_by_side {
+                self.scroll = self.to_row(top).min(self.max_scroll());
+            }
         }
     }
 
@@ -352,13 +353,10 @@ impl DiffView {
             }
         };
         let (body_room, body_widest) = if split {
-            // the left column is the narrower one, and the +/- marker is not drawn there
+            // the left column is the narrower one, and the +/- marker is not part of its text
             let left = w.saturating_sub(2) / 2;
             (
-                left.saturating_sub(match self.style {
-                    SideBySideStyle::Classic => CELL_GUTTER,
-                    SideBySideStyle::Aligned => ALIGNED_CELL_GUTTER,
-                }),
+                left.saturating_sub(cell_gutter(self.sbs.markers)),
                 widest.body.saturating_sub(1),
             )
         } else {
@@ -566,7 +564,7 @@ pub fn render(
     view.height = inner.height as usize;
     view.width = inner.width as usize;
     view.inner = inner;
-    view.set_style(opts.side_by_side);
+    view.set_side_by_side(opts.side_by_side);
 
     // pick the layout first: it decides what `scroll` means
     let want_split = opts.layout == DiffLayout::SideBySide
@@ -848,47 +846,64 @@ fn unified_lines(view: &DiffView, w: usize, focused: bool, tab: usize) -> Vec<Li
     out
 }
 
-/// One half of a side-by-side row: `NNNN ` line number plus the text, padded to `cell_w`.
+/// One half of a side-by-side row: the line number (and `-` / `+` when markers are on), then the
+/// text with the words that changed highlighted, padded to `cell_w`. A side without a line is
+/// blank, or hatched when that is switched on.
 fn cell(
     view: &DiffView,
     idx: Option<usize>,
     left: bool,
     cell_w: usize,
     tab: usize,
+    marks: &[Range<usize>],
 ) -> Vec<Span<'static>> {
     let Some(idx) = idx else {
-        return vec![Span::raw(" ".repeat(cell_w))];
+        return vec![if view.sbs.hatch {
+            Span::styled("╱".repeat(cell_w), Style::new().fg(theme::HATCH))
+        } else {
+            Span::raw(" ".repeat(cell_w))
+        }];
     };
     let l = &view.diff.lines[idx];
     let (style, bg) = kind_style(l.kind, &l.raw, false);
     let bg_style = bg.map(|c| Style::new().bg(c)).unwrap_or_default();
+    let strong = match l.kind {
+        LineKind::Del => theme::DEL_BG_STRONG,
+        _ => theme::ADD_BG_STRONG,
+    };
 
     let no = if left { l.old_no } else { l.new_no };
-    let gutter = match no {
-        Some(n) => format!("{n:>4} "),
-        None => "     ".to_string(),
+    let number = no.map_or("    ".to_string(), |n| format!("{n:>4}"));
+    let text_w = cell_w.saturating_sub(cell_gutter(view.sbs.markers));
+    let mut spans = if view.sbs.markers {
+        let marker = match l.kind {
+            LineKind::Del => "-",
+            LineKind::Add => "+",
+            _ => " ",
+        };
+        vec![
+            Span::styled(number, theme::muted().patch(bg_style)),
+            Span::styled(marker, style.patch(bg_style)),
+            Span::styled(" ", bg_style),
+        ]
+    } else {
+        // the column already says which side it is
+        vec![Span::styled(
+            format!("{number} "),
+            theme::muted().patch(bg_style),
+        )]
     };
-    let text_w = cell_w.saturating_sub(gutter.len());
-    // the +/-/space marker is redundant: the column already says which side it is
-    let mut spans = vec![Span::styled(gutter, theme::muted().patch(bg_style))];
-    let shown = match view.tokens_for(idx) {
-        Some(tokens) => {
-            let part = slice_styled(&token_pieces(tokens, tab), view.hscroll, text_w);
-            let shown: usize = part.iter().map(|s| width(&s.content)).sum();
-            spans.extend(
-                part.into_iter()
-                    .map(|s| Span::styled(s.content, s.style.patch(bg_style))),
-            );
-            shown
-        }
-        None => {
-            let body = l.raw.get(1..).unwrap_or("");
-            let text = slice_width(&clean(body, tab), view.hscroll, text_w);
-            let shown = width(&text);
-            spans.push(Span::styled(text, style.patch(bg_style)));
-            shown
-        }
+    let pieces = match view.tokens_for(idx) {
+        Some(tokens) => token_pieces(tokens, tab),
+        None => vec![(style, clean(l.raw.get(1..).unwrap_or(""), tab))],
     };
+    let part = slice_styled(&mark_pieces(pieces, marks, strong), view.hscroll, text_w);
+    let shown: usize = part.iter().map(|s| width(&s.content)).sum();
+    // the line's own tint sits underneath, so a highlighted word keeps its stronger one
+    spans.extend(
+        part.into_iter()
+            .map(|s| Span::styled(s.content, bg_style.patch(s.style))),
+    );
     spans.push(Span::styled(
         " ".repeat(text_w.saturating_sub(shown)),
         bg_style,
@@ -897,7 +912,7 @@ fn cell(
 }
 
 /// Give the characters inside `marks` (positions in characters, ascending) the background `bg`.
-fn mark_pieces(
+pub fn mark_pieces(
     pieces: Vec<(Style, String)>,
     marks: &[Range<usize>],
     bg: Color,
@@ -945,61 +960,6 @@ fn word_marks(
     align::word_changes(&text(&old.raw), &text(&new.raw))
 }
 
-/// One half of a side-by-side row in the aligned style: `NNNN- ` (the number and what the line
-/// is), the text with the words that changed highlighted, and hatching where there is no line.
-fn aligned_cell(
-    view: &DiffView,
-    idx: Option<usize>,
-    left: bool,
-    cell_w: usize,
-    tab: usize,
-    marks: &[Range<usize>],
-) -> Vec<Span<'static>> {
-    let Some(idx) = idx else {
-        return vec![Span::styled(
-            "╱".repeat(cell_w),
-            Style::new().fg(theme::HATCH),
-        )];
-    };
-    let l = &view.diff.lines[idx];
-    let (style, bg) = kind_style(l.kind, &l.raw, false);
-    let bg_style = bg.map(|c| Style::new().bg(c)).unwrap_or_default();
-    let strong = match l.kind {
-        LineKind::Del => theme::DEL_BG_STRONG,
-        _ => theme::ADD_BG_STRONG,
-    };
-
-    let no = if left { l.old_no } else { l.new_no };
-    let number = no.map_or("    ".to_string(), |n| format!("{n:>4}"));
-    let marker = match l.kind {
-        LineKind::Del => "-",
-        LineKind::Add => "+",
-        _ => " ",
-    };
-    let text_w = cell_w.saturating_sub(ALIGNED_CELL_GUTTER);
-    let mut spans = vec![
-        Span::styled(number, theme::muted().patch(bg_style)),
-        Span::styled(marker, style.patch(bg_style)),
-        Span::styled(" ", bg_style),
-    ];
-    let pieces = match view.tokens_for(idx) {
-        Some(tokens) => token_pieces(tokens, tab),
-        None => vec![(style, clean(l.raw.get(1..).unwrap_or(""), tab))],
-    };
-    let part = slice_styled(&mark_pieces(pieces, marks, strong), view.hscroll, text_w);
-    let shown: usize = part.iter().map(|s| width(&s.content)).sum();
-    // the line's own tint sits underneath, so a highlighted word keeps its stronger one
-    spans.extend(
-        part.into_iter()
-            .map(|s| Span::styled(s.content, bg_style.patch(s.style))),
-    );
-    spans.push(Span::styled(
-        " ".repeat(text_w.saturating_sub(shown)),
-        bg_style,
-    ));
-    spans
-}
-
 fn side_by_side_lines(view: &DiffView, w: usize, focused: bool, tab: usize) -> Vec<Line<'static>> {
     // bar | left cell | separator | right cell
     let left_w = w.saturating_sub(2) / 2;
@@ -1026,16 +986,14 @@ fn side_by_side_lines(view: &DiffView, w: usize, focused: bool, tab: usize) -> V
                 spans.push(Span::styled(text, style));
             }
             SbsRow::Pair(l, r) => {
-                if view.style == SideBySideStyle::Aligned {
-                    let (old_marks, new_marks) = word_marks(view, l, r, tab);
-                    spans.extend(aligned_cell(view, l, true, left_w, tab, &old_marks));
-                    spans.push(Span::styled("│", theme::muted()));
-                    spans.extend(aligned_cell(view, r, false, right_w, tab, &new_marks));
+                let (old_marks, new_marks) = if view.sbs.words {
+                    word_marks(view, l, r, tab)
                 } else {
-                    spans.extend(cell(view, l, true, left_w, tab));
-                    spans.push(Span::styled("│", theme::muted()));
-                    spans.extend(cell(view, r, false, right_w, tab));
-                }
+                    Default::default()
+                };
+                spans.extend(cell(view, l, true, left_w, tab, &old_marks));
+                spans.push(Span::styled("│", theme::muted()));
+                spans.extend(cell(view, r, false, right_w, tab, &new_marks));
             }
         }
         out.push(Line::from(spans));
@@ -1106,7 +1064,7 @@ index 111..222 100644
     #[test]
     fn rows_pair_removed_and_added_lines() {
         let diff = Diff::parse(CHANGE);
-        let rows = build_rows(&diff, SideBySideStyle::Classic);
+        let rows = build_rows(&diff, false);
         let text = |i: Option<usize>| i.map(|i| diff.lines[i].raw.clone());
         let pairs: Vec<(Option<String>, Option<String>)> = rows
             .iter()
@@ -1167,20 +1125,35 @@ index 111..222 100644
             .collect()
     }
 
+    /// Every side-by-side switch off.
+    const OFF: SideBySideOpts = SideBySideOpts {
+        align: false,
+        hatch: false,
+        words: false,
+        markers: false,
+    };
+
+    /// Everything off but what `on` turns on.
+    fn only(on: impl FnOnce(&mut SideBySideOpts)) -> SideBySideOpts {
+        let mut opts = OFF;
+        on(&mut opts);
+        opts
+    }
+
     fn draw_term(
         view: &mut DiffView,
         w: u16,
         layout: DiffLayout,
         syntax: Option<&'static str>,
     ) -> Terminal<TestBackend> {
-        draw_styled(view, w, layout, SideBySideStyle::Classic, syntax)
+        draw_styled(view, w, layout, OFF, syntax)
     }
 
     fn draw_styled(
         view: &mut DiffView,
         w: u16,
         layout: DiffLayout,
-        side_by_side: SideBySideStyle,
+        side_by_side: SideBySideOpts,
         syntax: Option<&'static str>,
     ) -> Terminal<TestBackend> {
         let mut term = Terminal::new(TestBackend::new(w, 14)).unwrap();
@@ -1327,12 +1300,11 @@ index 111..222 100644
     }
 
     #[test]
-    fn the_aligned_style_keeps_matching_lines_on_one_row() {
+    fn aligning_lines_pairs_matching_ones_and_leaves_the_rest_in_order() {
         let diff = Diff::parse(REINDENT);
         // lines 4..=9 are the removed ones, 10..=12 the added ones
-        let aligned = build_rows(&diff, SideBySideStyle::Aligned);
         assert_eq!(
-            pairs(&aligned),
+            pairs(&build_rows(&diff, true)),
             vec![
                 (Some(4), Some(10)),
                 (Some(5), None),
@@ -1342,9 +1314,8 @@ index 111..222 100644
                 (Some(9), Some(12)),
             ]
         );
-        let classic = build_rows(&diff, SideBySideStyle::Classic);
         assert_eq!(
-            pairs(&classic),
+            pairs(&build_rows(&diff, false)),
             vec![
                 (Some(4), Some(10)),
                 (Some(5), Some(11)),
@@ -1353,7 +1324,7 @@ index 111..222 100644
                 (Some(8), None),
                 (Some(9), None),
             ],
-            "the classic style is untouched"
+            "without it the lines face each other in the order they come"
         );
     }
 
@@ -1362,7 +1333,7 @@ index 111..222 100644
         // the added `x` has no counterpart and comes before the matching `a`
         let text = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-a\n-b\n+x\n+a\n";
         let mut v = DiffView {
-            style: SideBySideStyle::Aligned,
+            sbs: only(|o| o.align = true),
             ..Default::default()
         };
         v.set_text(text, false);
@@ -1382,26 +1353,58 @@ index 111..222 100644
         assert!(v.diff.hunks[0].end > v.to_line(first_pair));
     }
 
-    #[test]
-    fn the_aligned_style_draws_gaps_markers_and_the_changed_words() {
+    fn draw_with(text: &str, opts: SideBySideOpts) -> (Vec<String>, Terminal<TestBackend>) {
         let mut v = DiffView::default();
-        v.set_text(WORDS, false);
-        let term = draw_styled(
-            &mut v,
-            100,
-            DiffLayout::SideBySide,
-            SideBySideStyle::Aligned,
-            None,
-        );
-        let rows = screen(&term);
-        let edited = rows.iter().find(|r| r.contains("count")).unwrap();
-        assert!(
-            edited.contains("-") && edited.contains("quantity"),
-            "an edited line shares its row with the new version: {edited}"
-        );
-        assert!(edited.contains("1- let total") && edited.contains("1+ let total"));
+        v.set_text(text, false);
+        let term = draw_styled(&mut v, 100, DiffLayout::SideBySide, opts, None);
+        (screen(&term), term)
+    }
 
-        // the changed word is tinted more strongly than the rest of the line
+    #[test]
+    fn with_every_switch_off_the_columns_are_plain() {
+        let (rows, term) = draw_with(WORDS, OFF);
+        assert!(
+            rows.iter().all(|r| !r.contains('╱') && !r.contains("1- ")),
+            "{}",
+            rows.join("\n")
+        );
+        let gone = rows.iter().find(|r| r.contains("gone")).unwrap();
+        assert!(gone.contains("2 let gone"), "number, no marker: {gone}");
+        assert_eq!(style_of(&term, "count", "count").bg, Some(theme::DEL_BG));
+    }
+
+    #[test]
+    fn markers_alone_show_minus_and_plus() {
+        let (rows, term) = draw_with(WORDS, only(|o| o.markers = true));
+        let edited = rows.iter().find(|r| r.contains("count")).unwrap();
+        assert!(edited.contains("1- let total") && edited.contains("1+ let total"));
+        let gone = rows.iter().find(|r| r.contains("gone")).unwrap();
+        assert!(
+            gone.contains("2- let gone") && !gone.contains('╱'),
+            "{gone}"
+        );
+        assert_eq!(
+            style_of(&term, "count", "count").bg,
+            Some(theme::DEL_BG),
+            "no word highlight"
+        );
+    }
+
+    #[test]
+    fn hatching_alone_fills_the_empty_side() {
+        let (rows, term) = draw_with(WORDS, only(|o| o.hatch = true));
+        let gone = rows.iter().find(|r| r.contains("gone")).unwrap();
+        assert!(gone.contains('╱') && gone.contains("2 let gone"), "{gone}");
+        assert!(rows.iter().all(|r| !r.contains("1- ")), "no markers");
+        assert_eq!(style_of(&term, "count", "count").bg, Some(theme::DEL_BG));
+        // the gap is hatching all the way to the border
+        assert!(gone.ends_with("╱│"), "{gone}");
+    }
+
+    #[test]
+    fn word_highlights_alone_tint_the_changed_words_more_strongly() {
+        let (rows, term) = draw_with(WORDS, only(|o| o.words = true));
+        assert!(rows.iter().all(|r| !r.contains('╱') && !r.contains("1- ")));
         assert_eq!(
             style_of(&term, "count", "count").bg,
             Some(theme::DEL_BG_STRONG)
@@ -1412,65 +1415,61 @@ index 111..222 100644
         );
         assert_eq!(
             style_of(&term, "let total", "total").bg,
+            Some(theme::DEL_BG),
+            "the rest of the line keeps the ordinary tint"
+        );
+    }
+
+    #[test]
+    fn aligning_alone_moves_lines_but_adds_no_decoration() {
+        let both_sides = |rows: &[String]| {
+            rows.iter()
+                .filter(|r| r.matches("match a with").count() == 2)
+                .count()
+        };
+        let (rows, term) = draw_with(REINDENT, only(|o| o.align = true));
+        assert_eq!(both_sides(&rows), 1, "{}", rows.join("\n"));
+        assert!(rows.iter().all(|r| !r.contains('╱') && !r.contains("5- ")));
+        assert_eq!(
+            style_of(&term, "match a with", "match").bg,
             Some(theme::DEL_BG)
         );
+        let (rows, _) = draw_with(REINDENT, OFF);
+        assert_eq!(both_sides(&rows), 0, "{}", rows.join("\n"));
+    }
+
+    #[test]
+    fn all_four_together_are_the_vscode_look() {
+        let (rows, term) = draw_with(REINDENT, SideBySideOpts::ALL);
+        assert!(rows.iter().any(|r| r.matches("match a with").count() == 2));
+        assert!(rows.iter().any(|r| r.contains('╱')));
+        assert!(rows.iter().any(|r| r.contains("5- ") && r.contains("2+ ")));
         assert_eq!(
-            style_of(&term, "1+ let total", "price").bg,
-            Some(theme::ADD_BG),
-            "unchanged words of an edited line keep the ordinary tint"
+            style_of(&term, "1+ let build", "(a: string list)").bg,
+            Some(theme::ADD_BG_STRONG),
+            "the inserted words are highlighted"
         );
-
-        // the removed line has nothing to face: hatching, not blank space
-        let gone = rows.iter().find(|r| r.contains("gone")).unwrap();
-        assert!(gone.contains("2- let gone") && gone.contains('╱'), "{gone}");
-
-        // the classic style has neither
-        let term = draw_styled(
-            &mut v,
-            100,
-            DiffLayout::SideBySide,
-            SideBySideStyle::Classic,
-            None,
-        );
-        assert!(
-            screen(&term)
-                .iter()
-                .all(|r| !r.contains('╱') && !r.contains("1- "))
-        );
-        assert_eq!(style_of(&term, "count", "count").bg, Some(theme::DEL_BG));
     }
 
     #[test]
     fn changed_words_keep_their_syntax_colours() {
         let mut v = DiffView::default();
         v.set_text(RUST, false);
-        let term = draw_styled(
-            &mut v,
-            100,
-            DiffLayout::SideBySide,
-            SideBySideStyle::Aligned,
-            THEME,
-        );
+        let on = only(|o| o.words = true);
+        let term = draw_styled(&mut v, 100, DiffLayout::SideBySide, on, THEME);
         let word = style_of(&term, "let new", "two");
         assert_eq!(word.bg, Some(theme::ADD_BG_STRONG));
-        let classic = draw_styled(
-            &mut v,
-            100,
-            DiffLayout::SideBySide,
-            SideBySideStyle::Classic,
-            THEME,
-        );
+        let off = draw_styled(&mut v, 100, DiffLayout::SideBySide, OFF, THEME);
         assert_eq!(
             word.fg,
-            style_of(&classic, "let new", "two").fg,
+            style_of(&off, "let new", "two").fg,
             "only the background changes"
         );
-        let plain = style_of(&term, "let new", "let");
-        assert_eq!(plain.bg, Some(theme::ADD_BG));
+        assert_eq!(style_of(&term, "let new", "let").bg, Some(theme::ADD_BG));
     }
 
     #[test]
-    fn the_style_follows_the_setting_and_keeps_the_place_in_the_diff() {
+    fn only_aligning_rebuilds_the_rows_and_it_keeps_the_place_in_the_diff() {
         let mut text = String::from("diff --git a/f.fs b/f.fs\n--- a/f.fs\n+++ b/f.fs\n");
         for h in 0..6 {
             let body = REINDENT.split_once("@@ -1,6 +1,3 @@\n").unwrap().1;
@@ -1478,62 +1477,65 @@ index 111..222 100644
         }
         let mut v = DiffView::default();
         v.set_text(&text, false);
-        let side = |v: &mut DiffView, style| {
-            draw_styled(v, 100, DiffLayout::SideBySide, style, None);
+        let side = |v: &mut DiffView, opts| {
+            draw_styled(v, 100, DiffLayout::SideBySide, opts, None);
         };
-        side(&mut v, SideBySideStyle::Classic);
-        let classic_rows = v.rows.len();
-        side(&mut v, SideBySideStyle::Aligned);
-        assert_eq!(v.style, SideBySideStyle::Aligned);
+        side(&mut v, OFF);
+        let plain = pairs(&v.rows);
+
+        for opts in [
+            only(|o| o.hatch = true),
+            only(|o| o.words = true),
+            only(|o| o.markers = true),
+        ] {
+            side(&mut v, opts);
+            assert_eq!(pairs(&v.rows), plain, "{opts:?} only changes how rows look");
+        }
+
+        side(&mut v, only(|o| o.align = true));
+        let aligned = pairs(&v.rows);
+        assert_ne!(aligned, plain);
         assert_eq!(
-            v.rows.len(),
-            classic_rows,
-            "same lines, only paired differently (6 old and 3 new per block)"
+            aligned.len(),
+            plain.len(),
+            "the same lines, paired differently"
         );
 
         v.scroll = 20;
         let top = v.to_line(v.scroll);
-        side(&mut v, SideBySideStyle::Classic);
-        assert_eq!(v.style, SideBySideStyle::Classic);
+        side(&mut v, OFF);
         let after = v.to_line(v.scroll);
         assert!(
             after.abs_diff(top) <= 6,
             "still near line {top}, now at {after}"
         );
-        assert_eq!(v.rows.len(), classic_rows);
+        assert_eq!(pairs(&v.rows), plain);
     }
 
     #[test]
-    fn the_sideways_range_accounts_for_the_wider_aligned_gutter() {
-        let mut v = wide_diff();
+    fn the_sideways_range_follows_the_width_of_the_gutter() {
+        // markers add a column to the gutter, so the text has one column less room
         let (w, layout) = (110, DiffLayout::SideBySide);
-        draw_styled(&mut v, w, layout, SideBySideStyle::Aligned, None);
-        let max = v.max_hscroll;
-        assert!(max > 80, "{max}");
+        let mut ranges = Vec::new();
+        for markers in [false, true] {
+            let opts = only(|o| o.markers = markers);
+            let mut v = wide_diff();
+            draw_styled(&mut v, w, layout, opts, None);
+            let max = v.max_hscroll;
+            ranges.push(max);
 
-        v.hscroll = max;
-        let rows = screen(&draw_styled(
-            &mut v,
-            w,
-            layout,
-            SideBySideStyle::Aligned,
-            None,
-        ));
-        assert!(
-            rows.iter().any(|r| r.contains("END│")),
-            "{}",
-            rows.join("\n")
-        );
-
-        v.hscroll = max - 1;
-        let rows = screen(&draw_styled(
-            &mut v,
-            w,
-            layout,
-            SideBySideStyle::Aligned,
-            None,
-        ));
-        assert!(!rows.iter().any(|r| r.contains("END")));
+            v.hscroll = max;
+            let rows = screen(&draw_styled(&mut v, w, layout, opts, None));
+            assert!(
+                rows.iter().any(|r| r.contains("END│")),
+                "markers {markers}:\n{}",
+                rows.join("\n")
+            );
+            v.hscroll = max - 1;
+            let rows = screen(&draw_styled(&mut v, w, layout, opts, None));
+            assert!(!rows.iter().any(|r| r.contains("END")), "markers {markers}");
+        }
+        assert_eq!(ranges[1], ranges[0] + 1);
     }
 
     #[test]
@@ -1735,7 +1737,7 @@ index 111..222 100644
         let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
         let opts = ViewOpts {
             layout: DiffLayout::Unified,
-            side_by_side: SideBySideStyle::Classic,
+            side_by_side: OFF,
             unchanged: Unchanged::Full,
             tab_width: 4,
             syntax: None,

@@ -44,46 +44,29 @@ impl DiffLayout {
     }
 }
 
-/// How a side-by-side diff pairs up removed and added lines.
+/// How a side-by-side diff is drawn. Every part is its own switch, so any mix works; with all of
+/// them off the two columns simply face each other in the order the lines come.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum SideBySideStyle {
-    /// Removed and added lines face each other in the order they come.
-    #[default]
-    Classic,
-    /// Like VS Code: matching lines share a row, a line without a counterpart faces a hatched
-    /// gap, and the words that changed inside a line are highlighted.
-    Aligned,
+pub struct SideBySideOpts {
+    /// Lines that say the same (ignoring indentation) share a row, so a re-indented block does
+    /// not push the two sides apart.
+    pub align: bool,
+    /// A side that has no line on a row shows hatching instead of blank space.
+    pub hatch: bool,
+    /// Highlight the words that changed inside a line and the one facing it.
+    pub words: bool,
+    /// Show `-` and `+` next to the line numbers.
+    pub markers: bool,
 }
 
-impl SideBySideStyle {
-    pub fn toggle(self) -> SideBySideStyle {
-        match self {
-            SideBySideStyle::Classic => SideBySideStyle::Aligned,
-            SideBySideStyle::Aligned => SideBySideStyle::Classic,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            SideBySideStyle::Classic => "Classic",
-            SideBySideStyle::Aligned => "VS Code",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            SideBySideStyle::Classic => "classic",
-            SideBySideStyle::Aligned => "vscode",
-        }
-    }
-
-    fn parse(s: &str) -> Option<SideBySideStyle> {
-        match s {
-            "classic" => Some(SideBySideStyle::Classic),
-            "vscode" | "aligned" => Some(SideBySideStyle::Aligned),
-            _ => None,
-        }
-    }
+impl SideBySideOpts {
+    /// Everything on: the way VS Code shows a diff.
+    pub const ALL: SideBySideOpts = SideBySideOpts {
+        align: true,
+        hatch: true,
+        words: true,
+        markers: true,
+    };
 }
 
 /// What to do with the unchanged parts of a file in a diff.
@@ -142,7 +125,7 @@ pub const TAB_CHOICES: [u8; 3] = [2, 4, 8];
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub diff_layout: DiffLayout,
-    pub side_by_side_style: SideBySideStyle,
+    pub side_by_side: SideBySideOpts,
     pub unchanged: Unchanged,
     pub ignore_whitespace: bool,
     pub context_lines: u8,
@@ -159,7 +142,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             diff_layout: DiffLayout::Unified,
-            side_by_side_style: SideBySideStyle::Classic,
+            side_by_side: SideBySideOpts::default(),
             unchanged: Unchanged::Fold,
             ignore_whitespace: false,
             context_lines: 3,
@@ -195,11 +178,16 @@ impl Settings {
                         s.diff_layout = l;
                     }
                 }
-                "side_by_side_style" => {
-                    if let Some(st) = SideBySideStyle::parse(v) {
-                        s.side_by_side_style = st;
-                    }
-                }
+                // the single choice an earlier version had: "vscode" is all four switches on
+                "side_by_side_style" => match v {
+                    "vscode" | "aligned" => s.side_by_side = SideBySideOpts::ALL,
+                    "classic" => s.side_by_side = SideBySideOpts::default(),
+                    _ => {}
+                },
+                "align_lines" => s.side_by_side.align = v == "true",
+                "hatch_gaps" => s.side_by_side.hatch = v == "true",
+                "highlight_words" => s.side_by_side.words = v == "true",
+                "diff_markers" => s.side_by_side.markers = v == "true",
                 "unchanged_lines" => {
                     if let Some(u) = Unchanged::parse(v) {
                         s.unchanged = u;
@@ -234,7 +222,10 @@ impl Settings {
         let mut text = format!(
             "# cGit settings (edited from the Settings tab)\n\
              diff_layout = {}\n\
-             side_by_side_style = {}\n\
+             align_lines = {}\n\
+             hatch_gaps = {}\n\
+             highlight_words = {}\n\
+             diff_markers = {}\n\
              unchanged_lines = {}\n\
              ignore_whitespace = {}\n\
              context_lines = {}\n\
@@ -242,7 +233,10 @@ impl Settings {
              syntax_theme = {}\n\
              mouse = {}\n",
             self.diff_layout.key(),
-            self.side_by_side_style.key(),
+            self.side_by_side.align,
+            self.side_by_side.hatch,
+            self.side_by_side.words,
+            self.side_by_side.markers,
             self.unchanged.key(),
             self.ignore_whitespace,
             self.context_lines,
@@ -288,7 +282,12 @@ mod tests {
     fn round_trips_through_text() {
         let s = Settings {
             diff_layout: DiffLayout::SideBySide,
-            side_by_side_style: SideBySideStyle::Aligned,
+            side_by_side: SideBySideOpts {
+                align: true,
+                hatch: false,
+                words: true,
+                markers: false,
+            },
             unchanged: Unchanged::Full,
             ignore_whitespace: true,
             context_lines: 8,
@@ -311,17 +310,60 @@ mod tests {
     }
 
     #[test]
-    fn the_side_by_side_style_defaults_to_classic_and_ignores_junk() {
+    fn every_side_by_side_switch_is_off_by_default_and_saved_on_its_own() {
+        let off = SideBySideOpts::default();
+        assert_eq!(Settings::default().side_by_side, off);
         assert_eq!(
-            Settings::default().side_by_side_style,
-            SideBySideStyle::Classic
+            off,
+            SideBySideOpts {
+                align: false,
+                hatch: false,
+                words: false,
+                markers: false
+            }
         );
+
+        type Switch = fn(SideBySideOpts) -> bool;
+        let switches: [(&str, Switch); 4] = [
+            ("align_lines", |o| o.align),
+            ("hatch_gaps", |o| o.hatch),
+            ("highlight_words", |o| o.words),
+            ("diff_markers", |o| o.markers),
+        ];
+        for (key, field) in switches {
+            let s = Settings::parse(&format!("{key} = true"));
+            let on = s.side_by_side;
+            assert!(field(on), "{key} turns its own switch on");
+            let count = [on.align, on.hatch, on.words, on.markers]
+                .into_iter()
+                .filter(|b| *b)
+                .count();
+            assert_eq!(count, 1, "and only that one: {on:?}");
+            assert!(s.serialize().contains(&format!("{key} = true")));
+        }
+        assert!(!Settings::parse("align_lines = maybe").side_by_side.align);
+    }
+
+    #[test]
+    fn the_single_style_choice_of_an_earlier_version_still_loads() {
         for value in ["vscode", "aligned"] {
             let s = Settings::parse(&format!("side_by_side_style = {value}"));
-            assert_eq!(s.side_by_side_style, SideBySideStyle::Aligned);
+            assert_eq!(s.side_by_side, SideBySideOpts::ALL);
         }
+        let s = Settings::parse("side_by_side_style = classic");
+        assert_eq!(s.side_by_side, SideBySideOpts::default());
         let s = Settings::parse("side_by_side_style = fancy");
-        assert_eq!(s.side_by_side_style, SideBySideStyle::Classic);
+        assert_eq!(s.side_by_side, SideBySideOpts::default());
+        // a switch written after it wins, so the old line only provides the starting point
+        let s = Settings::parse("side_by_side_style = vscode\nhatch_gaps = false\n");
+        assert!(s.side_by_side.align && s.side_by_side.words && s.side_by_side.markers);
+        assert!(!s.side_by_side.hatch);
+        assert!(
+            !Settings::parse("side_by_side_style = vscode")
+                .serialize()
+                .contains("side_by_side_style"),
+            "it is saved as the four switches from now on"
+        );
     }
 
     #[test]

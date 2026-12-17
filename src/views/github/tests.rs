@@ -1189,6 +1189,95 @@ fn a_long_log_opens_at_its_end() {
 }
 
 #[test]
+fn the_jobs_and_steps_of_a_run_are_drawn_as_a_graph() {
+    let mut fx = setup();
+    // the shape of a release workflow: one job, two in parallel, then one that waits for both
+    let job = |name: &str, from: &str, to: &str, steps: &str| {
+        format!(
+            r#"{{"name":"{name}","status":"completed","conclusion":"success","startedAt":"{from}","completedAt":"{to}","steps":[{steps}]}}"#
+        )
+    };
+    let step = |name: &str, from: &str, to: &str| {
+        format!(
+            r#"{{"name":"{name}","status":"completed","conclusion":"success","startedAt":"{from}","completedAt":"{to}"}}"#
+        )
+    };
+    let day = "2026-12-16T10";
+    let detail = format!(
+        r#"{{"jobs":[{},{},{},{}]}}"#,
+        job(
+            "Read version",
+            &format!("{day}:00:00Z"),
+            &format!("{day}:00:05Z"),
+            &step(
+                "Set up job",
+                &format!("{day}:00:00Z"),
+                &format!("{day}:00:02Z")
+            )
+        ),
+        job(
+            "Build windows",
+            &format!("{day}:00:09Z"),
+            &format!("{day}:01:02Z"),
+            &step(
+                "Compile",
+                &format!("{day}:00:10Z"),
+                &format!("{day}:01:00Z")
+            )
+        ),
+        job(
+            "Build linux",
+            &format!("{day}:00:09Z"),
+            &format!("{day}:00:55Z"),
+            &step(
+                "Compile",
+                &format!("{day}:00:10Z"),
+                &format!("{day}:00:50Z")
+            )
+        ),
+        job(
+            "Publish release",
+            &format!("{day}:01:05Z"),
+            &format!("{day}:01:20Z"),
+            &step("Upload", &format!("{day}:01:06Z"), &format!("{day}:01:19Z"))
+        ),
+    );
+    fx.fake.reply("run view 55 --json", &detail, 0);
+    open_github(&mut fx.app);
+    press(&mut fx.app, '.');
+    press(&mut fx.app, '.');
+    let s = screen(&mut fx.app, 150, 40);
+    assert!(s.contains("Jobs (4)"), "{s}");
+    for name in [
+        "Read version",
+        "Build windows",
+        "Build linux",
+        "Publish release",
+        "Set up job",
+        "Compile",
+        "Upload",
+    ] {
+        assert!(s.contains(name), "{name} is shown:\n{s}");
+    }
+    assert!(s.contains("◉"), "jobs are big dots:\n{s}");
+    assert!(
+        s.contains("╮") && s.contains("╯"),
+        "the fork and the join are drawn:\n{s}"
+    );
+    assert!(s.contains("Compile  50s"), "how long a step took:\n{s}");
+    assert!(s.contains("✓ · 53s"), "and a whole job:\n{s}");
+    assert!(s.contains("worked out from the start and finish times"));
+    // a run without times (all the other tests) has no hand-overs, so no such note
+    fx.fake.reply("run view 55 --json", RUN_DETAIL, 0);
+    press(&mut fx.app, 'r');
+    let s = screen(&mut fx.app, 150, 40);
+    assert!(
+        s.contains("Run tests") && !s.contains("worked out from"),
+        "{s}"
+    );
+}
+
+#[test]
 fn a_workflow_can_be_started_on_the_current_branch() {
     let mut fx = setup();
     open_github(&mut fx.app);
@@ -1384,7 +1473,7 @@ fn real_github_tab_dump() {
     println!("{}\n", screen(&mut app, 140, 22));
     press(&mut app, '.');
     wait(&mut app, &|a| a.github.runs.detail.is_some());
-    println!("{}\n", screen(&mut app, 140, 30));
+    println!("{}\n", screen(&mut app, 140, 64));
     press(&mut app, 'v');
     let until = Instant::now() + Duration::from_secs(8);
     while Instant::now() < until {

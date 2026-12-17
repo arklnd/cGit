@@ -6,6 +6,7 @@
 //! tab is open, and always fetched on worker threads; the screen never waits for them.
 
 pub mod issues;
+pub mod pipeline;
 pub mod pulls;
 pub mod runs;
 pub mod text;

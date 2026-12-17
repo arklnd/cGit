@@ -66,19 +66,29 @@ fn take_free(lanes: &mut Vec<Option<Lane>>) -> usize {
 }
 
 pub fn layout(commits: &[Commit]) -> Graph {
+    layout_nodes(
+        commits
+            .iter()
+            .map(|c| (c.hash.as_str(), c.parents.as_slice())),
+    )
+}
+
+/// The same layout for anything shaped like a history: `(id, parents)` in an order where every
+/// node comes before its parents. The workflow graph of a run uses it with steps as nodes.
+pub fn layout_nodes<'a>(nodes: impl IntoIterator<Item = (&'a str, &'a [String])>) -> Graph {
     let mut lanes: Vec<Option<Lane>> = Vec::new();
     let mut next_color = 0usize;
     let mut fresh_color = || {
         next_color += 1;
         next_color - 1
     };
-    let mut rows = Vec::with_capacity(commits.len());
+    let mut rows = Vec::new();
 
-    for c in commits {
+    for (id, node_parents) in nodes {
         let hits: Vec<usize> = lanes
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.as_ref().is_some_and(|l| l.expect == c.hash))
+            .filter(|(_, l)| l.as_ref().is_some_and(|l| l.expect == id))
             .map(|(i, _)| i)
             .collect();
         let (lane, color) = match hits.first() {
@@ -109,7 +119,7 @@ pub fn layout(commits: &[Commit]) -> Graph {
         for &l in &hits {
             lanes[l] = None;
         }
-        let mut parents = c.parents.iter();
+        let mut parents = node_parents.iter();
         if let Some(first) = parents.next() {
             lanes[lane] = Some(Lane {
                 expect: first.clone(),
@@ -147,7 +157,7 @@ pub fn layout(commits: &[Commit]) -> Graph {
         rows.push(GraphRow {
             lane,
             color,
-            merge: c.parents.len() > 1,
+            merge: node_parents.len() > 1,
             pass,
             merges_in,
             branches_out,

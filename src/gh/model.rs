@@ -364,6 +364,10 @@ pub struct Step {
     pub status: String,
     #[serde(default, deserialize_with = "nz")]
     pub conclusion: String,
+    #[serde(default, deserialize_with = "nz")]
+    pub started_at: String,
+    #[serde(default, deserialize_with = "nz")]
+    pub completed_at: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -375,6 +379,10 @@ pub struct Job {
     pub status: String,
     #[serde(default, deserialize_with = "nz")]
     pub conclusion: String,
+    #[serde(default, deserialize_with = "nz")]
+    pub started_at: String,
+    #[serde(default, deserialize_with = "nz")]
+    pub completed_at: String,
     #[serde(default, deserialize_with = "nz")]
     pub steps: Vec<Step>,
 }
@@ -421,6 +429,12 @@ pub fn epoch(ts: &str) -> Option<i64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// A moment as seconds, or None for "not yet": GitHub writes `0001-01-01T00:00:00Z` for a job
+/// or step that has not started or finished.
+pub fn when(ts: &str) -> Option<i64> {
+    epoch(ts).filter(|t| *t > 946_684_800)
 }
 
 pub fn now_secs() -> i64 {

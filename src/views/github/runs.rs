@@ -8,6 +8,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::pipeline;
 use super::text::{self, TLine, TextView};
 use super::{
     ACTIVE_REFRESH, DEBOUNCE, Listing, REFRESH_AFTER, bucket_style, clip, copy_to_clipboard,
@@ -16,6 +17,7 @@ use super::{
 use crate::action::{Action, GhCmd};
 use crate::app::App;
 use crate::cache::Lru;
+use crate::gh::model::now_secs;
 use crate::gh::model::status_bucket;
 use crate::gh::query::{Paged, RunQuery, RunScope, RunStatus};
 use crate::gh::{Bucket, Run, RunDetail, Workflow, ago};
@@ -336,22 +338,38 @@ fn jobs_text(run: &Run, detail: Option<&RunDetail>, error: Option<&str>) -> Vec<
         }
         return out;
     };
-    out.push(TLine::Spans(Line::styled(
+    let mut heading = vec![Span::styled(
         format!("Jobs ({})", d.jobs.len()),
         Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
-    )));
-    for job in &d.jobs {
-        out.push(TLine::Spans(Line::from(vec![
-            Span::raw("  "),
-            glyph(status_bucket(&job.status, &job.conclusion)),
-            Span::styled(job.name.clone(), theme::bold()),
-        ])));
-        for step in &job.steps {
-            out.push(TLine::Spans(Line::from(vec![
-                Span::raw("      "),
-                glyph(status_bucket(&step.status, &step.conclusion)),
-                Span::raw(step.name.clone()),
-            ])));
+    )];
+    match pipeline::lines(&d.jobs, now_secs()) {
+        Some((graph, inferred)) => {
+            if inferred {
+                heading.push(Span::styled(
+                    "  what follows what is worked out from the start and finish times",
+                    theme::muted(),
+                ));
+            }
+            out.push(TLine::Spans(Line::from(heading)));
+            out.extend(graph);
+        }
+        None => {
+            // too many parallel jobs for lanes: a plain list
+            out.push(TLine::Spans(Line::from(heading)));
+            for job in &d.jobs {
+                out.push(TLine::Spans(Line::from(vec![
+                    Span::raw("  "),
+                    glyph(status_bucket(&job.status, &job.conclusion)),
+                    Span::styled(job.name.clone(), theme::bold()),
+                ])));
+                for step in &job.steps {
+                    out.push(TLine::Spans(Line::from(vec![
+                        Span::raw("      "),
+                        glyph(status_bucket(&step.status, &step.conclusion)),
+                        Span::raw(step.name.clone()),
+                    ])));
+                }
+            }
         }
     }
     out

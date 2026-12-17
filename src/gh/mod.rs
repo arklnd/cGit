@@ -396,7 +396,25 @@ pub mod testutil {
                 fs::set_permissions(fake.path(), fs::Permissions::from_mode(0o755)).unwrap();
             }
             fs::create_dir_all(fake.dir.path().join("replies")).unwrap();
+            fake.wait_until_runnable();
             fake
+        }
+
+        /// Running a script right after writing it can fail with "text file busy" while another
+        /// test's `fork` still holds the file open for writing. Try until it works, so the code
+        /// under test never sees that (it would take it for a missing `gh`).
+        fn wait_until_runnable(&self) {
+            for _ in 0..200 {
+                match std::process::Command::new(self.path())
+                    .arg("--cgit-warmup")
+                    .output()
+                {
+                    Err(e) if e.raw_os_error() == Some(26) => {
+                        std::thread::sleep(std::time::Duration::from_millis(5))
+                    }
+                    _ => return,
+                }
+            }
         }
 
         /// The answers that make `gh` look installed, logged in and attached to `o/r`.
@@ -446,6 +464,7 @@ pub mod testutil {
     /// Replies live in `replies/<args joined by _>`; the script picks the longest prefix of its
     /// own arguments that has a file.
     const SCRIPT: &str = r#"#!/bin/sh
+[ "$1" = "--cgit-warmup" ] && exit 0
 dir="$(dirname "$0")"
 echo "$*" >> "$dir/calls.log"
 words=""

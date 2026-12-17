@@ -58,7 +58,7 @@ cGit --update --channel pre-release    # also consider the builds made for every
 | **4 Stashes** | List, preview the diff, new stash (includes untracked files), apply, pop, drop, branch from stash. |
 | **6 Settings** | **Git identity**: view and edit `user.name` / `user.email` for *this repository* and *globally*, see which one wins, remove a value. **Diff options**: unified or **side-by-side** layout, four independent **side-by-side** switches (**align lines**, so matching lines share a row even when a block was re-indented; **hatched gaps** where a side has no line; **word highlights** inside changed lines, worked out like VS Code does; **`+`/`-` markers** next to the line numbers: all off is the classic look, all on is the way VS Code shows a diff), **fold unchanged areas or show the whole file**, ignore whitespace, context lines, tab width and the **syntax colour theme** with a live preview (all global: they apply to every diff in every tab). **Interface**: turn mouse support on or off. **Updates**: whether a newer cGit exists (Enter checks again), switch the daily check off, choose stable or pre-release builds. **Remotes**: list, add, change URL, rename, remove, and fetch a single remote. **GitHub**: what `gh` can do here (not installed, not logged in, no GitHub remote, or ready as which user), `Enter` logs in, and a switch for the whole integration. |
 | **5 Conflicts** | Resolve each hunk with *current / incoming / both / neither*, undo, save and stage; take a whole side; keep/remove files for delete conflicts; continue, abort or skip the running merge, rebase, cherry-pick or revert. Conflicts found after any operation take you here automatically. |
-| **7 GitHub** | Only shown when `gh` is installed, logged in and the repository has a GitHub remote. Three sections, switched with `,` `.` or by clicking: **Pull requests** (list with checks and review state, overview with description, comments, reviews, checks and files, the diff in cGit's own diff viewer; check out, **create one (the branch is pushed first)**, merge with the method you pick, approve / request changes / comment, edit title, description, labels and reviewers, close, reopen, draft ⇄ ready, update branch), **Issues** (list, description and comments; new, comment, close, reopen, edit, **create and check out a branch for the issue**) and **Actions** (workflow runs with their jobs and steps, the log of what failed, re-run, re-run failed jobs, cancel, start a workflow). Everything can also be opened in the browser or copied as a link. |
+| **7 GitHub** | Only shown when `gh` is installed, logged in and the repository has a GitHub remote. Three sections, switched with `,` `.` or by clicking: **Pull requests** (list with checks and review state, overview with description, comments, reviews, checks and files, the diff in cGit's own diff viewer; check out, **create one (the branch is pushed first)**, merge with the method you pick, approve / request changes / comment, edit title, description, labels and reviewers, close, reopen, draft ⇄ ready, update branch), **Issues** (list, description and comments; new, comment, close, reopen, edit, **create and check out a branch for the issue**) and **Actions** (workflow runs; their jobs and steps drawn as a **graph** with the same lanes and dots as History: a lane per job, a dot per step with how long it took, forks and joins where jobs wait for one another; the log of what failed, re-run, re-run failed jobs, cancel, start a workflow). Everything can also be opened in the browser or copied as a link. |
 | **Branch switcher** (`b`) | Fuzzy-searchable popup with match highlighting, All/Local/Remote/Tags filters, ahead/behind and last-commit preview. Remote branches become tracking branches, and typing an unknown name offers *Create branch*. |
 
 Also: fetch / pull / push in the background with a spinner (`f` `p` `P`, push sets the upstream
@@ -267,6 +267,13 @@ identity settings and keeps your commit message for when you are back.
   happens on background threads, so the screen never waits for GitHub. Changing actions (merge,
   comment, re-run …) run in the background too, except those that touch your work tree
   (`pr checkout`, `issue develop`, `--delete-branch`), which block input and refresh git afterwards.
+* **The workflow graph is the History graph.** A run's jobs and steps are laid out by the same
+  code (`src/graph.rs`, `src/graphview.rs`) as commits, with a step's "parent" being what comes
+  after it, so time runs from top to bottom. GitHub does not say which job `needs` which, so
+  the hand-overs are worked out from the clock: a job that started after another one finished
+  follows it. That matches the usual `needs:` chains and fan-outs and can only be wrong when a
+  job waited for a free runner, which is why the view says it is worked out. Dots are coloured
+  by how the job or step went; more than ten lanes (a wide matrix) fall back to a plain list.
 * **Pushing stays git's job.** Creating a pull request on an unpushed branch runs
   `git push --set-upstream` first, then `gh pr create`, as two steps of one action.
 * **A failing network does not take the tab away.** If `gh` stops answering the lists say so and
@@ -282,7 +289,8 @@ src/update/    update check (cached), install-source detection, `--update`; the 
 src/panes.rs   draggable pane borders: sizes, limits, mouse drag and resize keys
 src/views/     one module per tab: state, key handling, drawing
 src/gh/        the `gh` wrapper: running it, detecting what is possible, queries, serde models
-src/views/github/  the GitHub tab: pull requests, issues, actions, and the wrapping text pane
+src/views/github/  the GitHub tab: pull requests, issues, actions, the wrapping text pane, and
+                   pipeline.rs (jobs and steps of a run drawn with the commit-graph engine)
 src/popup.rs   input / confirm / menu / message / help / commit popups
 src/switcher.rs  the branch switcher widget
 src/diffview.rs  reusable scrollable diff widget: unified + side-by-side, hunk selection, colours

@@ -110,18 +110,49 @@ pub fn row_cells(row: &GraphRow, width: usize, is_head: bool) -> Vec<(char, Opti
 
 /// The row as styled spans (neighbouring cells of one colour share a span).
 pub fn row_spans(row: &GraphRow, width: usize, is_head: bool) -> Vec<Span<'static>> {
+    let look = is_head.then(|| {
+        (
+            None,
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+        )
+    });
+    row_spans_with(row, width, is_head, look)
+}
+
+/// Like `row_spans`, with the node drawn in `style` (and as `glyph` when given) instead of the
+/// colour of its lane: the workflow graph colours nodes by how a job or step went.
+pub fn row_spans_styled(
+    row: &GraphRow,
+    width: usize,
+    glyph: Option<char>,
+    style: Style,
+) -> Vec<Span<'static>> {
+    row_spans_with(row, width, false, Some((glyph, style)))
+}
+
+fn row_spans_with(
+    row: &GraphRow,
+    width: usize,
+    is_head: bool,
+    node_look: Option<(Option<char>, Style)>,
+) -> Vec<Span<'static>> {
     let cells = row_cells(row, width, is_head);
     let node = row.lane * 2;
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut text = String::new();
     let mut style: Option<Style> = None;
-    for (i, (ch, color)) in cells.into_iter().enumerate() {
+    for (i, (mut ch, color)) in cells.into_iter().enumerate() {
         let mut s = match color {
             Some(c) if ch != ' ' => Style::new().fg(palette(c)),
             _ => Style::new(),
         };
-        if i == node && is_head {
-            s = Style::new().fg(Color::White).add_modifier(Modifier::BOLD);
+        if i == node
+            && let Some((glyph, look)) = node_look
+        {
+            s = look;
+            if let Some(g) = glyph {
+                ch = g;
+            }
         }
         if style.is_some_and(|prev| prev != s) {
             spans.push(Span::styled(

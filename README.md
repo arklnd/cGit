@@ -3,14 +3,17 @@
 A terminal Git client in the spirit of GitHub Desktop and Sourcetree, built with
 [Ratatui](https://ratatui.rs). Point it at any repository and get a tree-style history,
 a fuzzy branch switcher, a diff viewer with hunk staging, stash management and an
-interactive conflict resolver, all from the keyboard.
+interactive conflict resolver, all from the keyboard. With the [GitHub CLI](https://cli.github.com)
+installed it also grows a GitHub tab: pull requests, issues and Actions runs.
 
 ```sh
 cargo run --release -- /path/to/any/repo    # or just: cargo run --release   (current directory)
 cargo install --path .                      # installs the `cGit` binary
 ```
 
-Requires `git` on your `PATH`. Press `?` inside the app for the key reference.
+Requires `git` on your `PATH`. The GitHub tab additionally needs [`gh`](https://cli.github.com)
+(logged in with `gh auth login`) and a repository with a GitHub remote; without them it is simply
+not there and nothing else changes. Press `?` inside the app for the key reference.
 
 ## Features
 
@@ -20,8 +23,9 @@ Requires `git` on your `PATH`. Press `?` inside the app for the key reference.
 | **2 History** | Commit graph drawn with rounded box characters (`●` commit, `○` merge, `◉` HEAD, `│ ╭ ╮ ╰ ╯ ├ ┤ ┬ ┴ ┼ ─` for lanes, forks, merges and crossings), one row per commit, one color per branch, plus branch/tag/remote badges. Commit details, per-file diffs with `+/−` counts, zoom mode, search, all-branches vs current-branch scope, older commits are paged in on demand, and details load in the background so scrolling stays smooth. Checkout, branch here, tag, cherry-pick, revert, reset (soft/mixed/hard), copy hash. |
 | **3 Branches** | Local, remote and tag lists with ahead/behind, what is unique to each side, switch, create, rename, delete (local, remote, tag), merge (ff / no-ff / squash), rebase. |
 | **4 Stashes** | List, preview the diff, new stash (includes untracked files), apply, pop, drop, branch from stash. |
-| **6 Settings** | **Git identity**: view and edit `user.name` / `user.email` for *this repository* and *globally*, see which one wins, remove a value. **Diff options**: unified or **side-by-side** layout, four independent **side-by-side** switches (**align lines**, so matching lines share a row even when a block was re-indented; **hatched gaps** where a side has no line; **word highlights** inside changed lines, worked out like VS Code does; **`+`/`-` markers** next to the line numbers: all off is the classic look, all on is the way VS Code shows a diff), **fold unchanged areas or show the whole file**, ignore whitespace, context lines, tab width and the **syntax colour theme** with a live preview (all global: they apply to every diff in every tab). **Interface**: turn mouse support on or off. **Remotes**: list, add, change URL, rename, remove, and fetch a single remote. |
+| **6 Settings** | **Git identity**: view and edit `user.name` / `user.email` for *this repository* and *globally*, see which one wins, remove a value. **Diff options**: unified or **side-by-side** layout, four independent **side-by-side** switches (**align lines**, so matching lines share a row even when a block was re-indented; **hatched gaps** where a side has no line; **word highlights** inside changed lines, worked out like VS Code does; **`+`/`-` markers** next to the line numbers: all off is the classic look, all on is the way VS Code shows a diff), **fold unchanged areas or show the whole file**, ignore whitespace, context lines, tab width and the **syntax colour theme** with a live preview (all global: they apply to every diff in every tab). **Interface**: turn mouse support on or off. **Remotes**: list, add, change URL, rename, remove, and fetch a single remote. **GitHub**: what `gh` can do here (not installed, not logged in, no GitHub remote, or ready as which user), `Enter` logs in, and a switch for the whole integration. |
 | **5 Conflicts** | Resolve each hunk with *current / incoming / both / neither*, undo, save and stage; take a whole side; keep/remove files for delete conflicts; continue, abort or skip the running merge, rebase, cherry-pick or revert. Conflicts found after any operation take you here automatically. |
+| **7 GitHub** | Only shown when `gh` is installed, logged in and the repository has a GitHub remote. Three sections, switched with `,` `.` or by clicking: **Pull requests** (list with checks and review state, overview with description, comments, reviews, checks and files, the diff in cGit's own diff viewer; check out, **create one (the branch is pushed first)**, merge with the method you pick, approve / request changes / comment, edit title, description, labels and reviewers, close, reopen, draft ⇄ ready, update branch), **Issues** (list, description and comments; new, comment, close, reopen, edit, **create and check out a branch for the issue**) and **Actions** (workflow runs with their jobs and steps, the log of what failed, re-run, re-run failed jobs, cancel, start a workflow). Everything can also be opened in the browser or copied as a link. |
 | **Branch switcher** (`b`) | Fuzzy-searchable popup with match highlighting, All/Local/Remote/Tags filters, ahead/behind and last-commit preview. Remote branches become tracking branches, and typing an unknown name offers *Create branch*. |
 
 Also: fetch / pull / push in the background with a spinner (`f` `p` `P`, push sets the upstream
@@ -50,7 +54,7 @@ Interface* if you prefer selecting text with the terminal; Shift+drag selects wh
 
 ## Keys at a glance
 
-Global: `1`-`6` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` pull · `P` push ·
+Global: `1`-`7` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` pull · `P` push ·
 `w` unified ⇄ side-by-side diff · `z` fold unchanged lines ⇄ whole file ·
 `<` `>` narrower / wider left pane · `[` `]` shorter / taller file list in History · `=` reset pane sizes · `r` refresh · `O` open repo · `?` help · `q` quit
 
@@ -84,6 +88,21 @@ Global: `1`-`6` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` 
 | `e` | edit an identity value or a remote's URL |
 | `x` | remove an identity value from that scope |
 | `a` `R` `d` | add / rename / remove a remote |
+
+### GitHub keys
+
+| | |
+|---|---|
+| `,` `.` | previous / next section (pull requests, issues, actions) |
+| `j` `k` `g` `G` | move · `Enter` `Tab` `l` focus the right pane · `Esc` `h` back |
+| `s` `a` `/` | state filter · scope filter (everyone / mine / review requested …) · search |
+| `o` `y` | open in the browser · copy the link |
+| **Pull requests** | `c` check out · `n` new (fill from the commits, as a draft, write title and description, or the browser) · `m` merge (asks how, then confirms) · `v` review · `C` comment · `e` edit · `x` close / reopen · `R` ready ⇄ draft · `u` update branch · `d` diff (`Tab` flips diff ⇄ overview, `n` `N` hunk) |
+| **Issues** | `n` new · `C` comment · `x` close / reopen · `B` branch for the issue · `e` edit |
+| **Actions** | `v` log · `R` re-run · `F` re-run failed jobs · `X` cancel · `W` start a workflow on this branch |
+
+Text you write (comments, descriptions) opens in a multi-line box: `Enter` is a new line, `Ctrl+S`
+or `Alt+Enter` sends it.
 
 If a commit fails because git doesn't know who you are, cGit offers to jump straight to the
 identity settings and keeps your commit message for when you are back.
@@ -185,6 +204,24 @@ identity settings and keeps your commit message for when you are back.
 * Editors, hooks and merge messages never block the UI: `GIT_EDITOR=true` for internal calls,
   your real `$EDITOR` only when you press `e`.
 
+* **GitHub goes through `gh`, never around it.** cGit does not read your token or speak to the
+  GitHub API itself: it runs `gh` with `--json` (parsed with `serde_json`), so your login, host,
+  proxy and enterprise settings apply. Commands run in the work tree with `-R OWNER/REPO` pinned
+  (so a repository with several remotes never makes `gh` ask), and with `GH_PROMPT_DISABLED=1`,
+  `NO_COLOR=1`, `GH_PAGER=cat` and `GH_EDITOR=true` so nothing can draw over the screen or open an
+  editor. Set `CGIT_GH` to use a different program than `gh`.
+* **GitHub data is kept apart from git data.** The git snapshot is polled every two seconds; GitHub
+  answers are not, because every call is a network round trip against a rate limit. Lists are
+  cached for a minute (five seconds while a run is going), details load a moment after the
+  selection settles, and answers to questions that are no longer relevant are dropped. All of it
+  happens on background threads, so the screen never waits for GitHub. Changing actions (merge,
+  comment, re-run …) run in the background too, except those that touch your work tree
+  (`pr checkout`, `issue develop`, `--delete-branch`), which block input and refresh git afterwards.
+* **Pushing stays git's job.** Creating a pull request on an unpushed branch runs
+  `git push --set-upstream` first, then `gh pr create`, as two steps of one action.
+* **A failing network does not take the tab away.** If `gh` stops answering the lists say so and
+  `r` tries again; the tab only disappears when `gh` is gone or you are logged out.
+
 ## Layout
 
 ```
@@ -193,6 +230,8 @@ src/git/       git wrapper + parsers (status, log graph, branches, diff, conflic
 src/settings.rs  cGit's own display options and their file format
 src/panes.rs   draggable pane borders: sizes, limits, mouse drag and resize keys
 src/views/     one module per tab: state, key handling, drawing
+src/gh/        the `gh` wrapper: running it, detecting what is possible, queries, serde models
+src/views/github/  the GitHub tab: pull requests, issues, actions, and the wrapping text pane
 src/popup.rs   input / confirm / menu / message / help / commit popups
 src/switcher.rs  the branch switcher widget
 src/diffview.rs  reusable scrollable diff widget: unified + side-by-side, hunk selection, colours
@@ -212,9 +251,13 @@ cargo test        # unit tests plus end-to-end flows against throw-away reposito
 cargo test dump_screens -- --ignored --nocapture            # prints rendered screens
 cargo test dump_settings_screens -- --ignored --nocapture   # settings + side-by-side diff
 cargo test perf_history -- --ignored --nocapture            # history scrolling: inline vs background
+cargo test real_gh -- --ignored --nocapture                 # every gh query against real GitHub (CGIT_SMOKE_REPO=owner/repo)
+cargo test real_github_tab -- --ignored --nocapture         # the GitHub tab on this repository, real gh
 ```
 
 ## Not (yet) included
 
 Interactive rebase editing, line-level staging, blame/file history, submodule and worktree
-management.
+management. On the GitHub side: inline review comments on single diff lines, releases, labels
+and workflow management beyond starting a run, and hints about GitHub inside the git tabs (the
+pull request of a branch, offering a release for a new tag).

@@ -44,6 +44,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Stashes => views::stashes::draw(app, f, body),
         Tab::Conflicts => views::conflicts::draw(app, f, body),
         Tab::Settings => views::settings::draw(app, f, body),
+        Tab::Github => views::github::draw(app, f, body),
     }
     draw_status(f, app, status);
     // the seam being dragged lights up so it is clear what moves
@@ -208,7 +209,8 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
     let mut spans: Vec<Span> = vec![Span::raw(" ")];
     let mut x = area.x + 1;
-    for (i, tab) in Tab::ALL.iter().enumerate() {
+    let shown = app.tabs();
+    for (i, tab) in shown.iter().enumerate() {
         let count = match tab {
             Tab::Changes => app
                 .status
@@ -223,6 +225,7 @@ fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
                 .iter()
                 .filter(|b| b.kind == BranchKind::Local)
                 .count(),
+            Tab::Github => views::github::open_prs(app),
             Tab::History | Tab::Settings => 0,
         };
         let suffix = if count > 0 {
@@ -321,6 +324,64 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ],
             stashes::Focus::Diff => vec![("j/k", "scroll"), ("←/→", "sideways"), ("Esc", "back")],
         },
+        Tab::Github => {
+            use views::github::{Section, issues, pulls, runs};
+            let mut h = match app.github.section {
+                Section::Pulls => match app.github.pulls.focus {
+                    pulls::Focus::List => vec![
+                        ("c", "checkout"),
+                        ("n", "new"),
+                        ("m", "merge"),
+                        ("v", "review"),
+                        ("C", "comment"),
+                        ("d", "diff"),
+                        ("s/a", "filter"),
+                        ("o", "browser"),
+                    ],
+                    pulls::Focus::Detail => vec![
+                        ("j/k", "scroll"),
+                        ("Tab", "diff/overview"),
+                        ("n/N", "hunk"),
+                        ("c", "checkout"),
+                        ("m", "merge"),
+                        ("Esc", "back"),
+                    ],
+                },
+                Section::Issues => match app.github.issues.focus {
+                    issues::Focus::List => vec![
+                        ("n", "new"),
+                        ("C", "comment"),
+                        ("x", "close/reopen"),
+                        ("B", "branch"),
+                        ("e", "edit"),
+                        ("s/a", "filter"),
+                        ("o", "browser"),
+                    ],
+                    issues::Focus::Detail => vec![("j/k", "scroll"), ("Esc", "back")],
+                },
+                Section::Runs => match app.github.runs.focus {
+                    runs::Focus::List => vec![
+                        ("v", "log"),
+                        ("R", "re-run"),
+                        ("F", "re-run failed"),
+                        ("X", "cancel"),
+                        ("W", "workflow"),
+                        ("s/a", "filter"),
+                        ("o", "browser"),
+                    ],
+                    runs::Focus::Detail => {
+                        vec![
+                            ("j/k", "scroll"),
+                            ("G", "end"),
+                            ("v", "log"),
+                            ("Esc", "back"),
+                        ]
+                    }
+                },
+            };
+            h.insert(0, (",/.", "section"));
+            h
+        }
         Tab::Settings => vec![
             ("Enter", "edit/toggle"),
             ("h/l", "change"),

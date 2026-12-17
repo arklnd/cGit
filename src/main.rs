@@ -3,6 +3,7 @@ mod app;
 mod cache;
 mod diffview;
 mod editor;
+mod gh;
 mod git;
 mod graph;
 mod graphview;
@@ -131,7 +132,24 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 
 /// Suspend the TUI, run the user's editor, then restore the screen.
 fn run_external(terminal: &mut DefaultTerminal, app: &mut App, ext: External) {
-    let External::Editor(path) = ext;
+    let path = match ext {
+        External::Editor(path) => path,
+        External::Command { program, args } => {
+            set_mouse(false);
+            ratatui::restore();
+            let status = Command::new(&program)
+                .args(&args)
+                .current_dir(&app.git.root)
+                .status();
+            *terminal = ratatui::init();
+            set_mouse(app.settings.mouse);
+            match status {
+                Ok(_) => app.after_command(),
+                Err(e) => app.flash_err(format!("Cannot run {}: {e}", program.display())),
+            }
+            return;
+        }
+    };
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "vi".to_string());

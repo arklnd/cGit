@@ -7,8 +7,9 @@ use anyhow::Result;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 
-use crate::action::{Action, GitCmd};
+use crate::action::{Action, GhCmd, GitCmd, Step};
 use crate::diffview::ViewOpts;
+use crate::gh::{self, Availability, Gh};
 use crate::git::status::{Status, parse_status};
 use crate::git::{Branch, DiffOpts, Git, RepoState, Stash};
 use crate::hits::{Hit, Hits, Pane};
@@ -31,21 +32,20 @@ pub enum Tab {
     Stashes,
     Conflicts,
     Settings,
+    /// Pull requests, issues and workflow runs; only offered while `gh` is ready.
+    Github,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Changes,
         Tab::History,
         Tab::Branches,
         Tab::Stashes,
         Tab::Conflicts,
         Tab::Settings,
+        Tab::Github,
     ];
-
-    pub fn index(self) -> usize {
-        Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
-    }
 
     pub fn title(self) -> &'static str {
         match self {
@@ -55,6 +55,7 @@ impl Tab {
             Tab::Stashes => "Stashes",
             Tab::Conflicts => "Conflicts",
             Tab::Settings => "Settings",
+            Tab::Github => "GitHub",
         }
     }
 }
@@ -80,12 +81,25 @@ pub enum TaskDone {
         message: String,
         result: Result<String>,
     },
+    /// A `gh` command (or the last one of a mixed sequence).
+    Gh { cmd: GhCmd, result: Result<String> },
+}
+
+impl TaskDone {
+    /// Does the git side (status, branches, history) need to be read again?
+    fn refreshes_git(&self) -> bool {
+        match self {
+            TaskDone::Gh { cmd, .. } => cmd.touches_repo,
+            _ => true,
+        }
+    }
 }
 
 pub enum TaskMsg {
     /// The step that is running now ("Switching to 'x'…", "Refreshing…").
     Step(String),
-    Done(TaskDone, Box<Snapshot>),
+    /// The work is over; the snapshot is there when git has to be read again.
+    Done(TaskDone, Option<Box<Snapshot>>),
 }
 
 /// A git operation running on a worker thread.
@@ -107,6 +121,34 @@ pub const BUSY_BOX_AFTER: Duration = Duration::from_millis(250);
 
 pub enum External {
     Editor(PathBuf),
+    /// A program that needs the terminal to itself, e.g. `gh auth login`.
+    Command {
+        program: PathBuf,
+        args: Vec<String>,
+    },
+}
+
+/// What cGit knows about the `gh` command line.
+pub struct GhState {
+    pub program: PathBuf,
+    pub avail: Availability,
+    /// A check is running in the background.
+    pub detecting: bool,
+    /// Bumped for every check, so a slow old answer cannot replace a newer one.
+    pub detect_gen: u64,
+}
+
+impl GhState {
+    fn new() -> GhState {
+        GhState {
+            program: std::env::var_os("CGIT_GH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("gh")),
+            avail: Availability::Unknown,
+            detecting: false,
+            detect_gen: 0,
+        }
+    }
 }
 
 pub struct App {
@@ -126,6 +168,8 @@ pub struct App {
     pub stash_view: views::stashes::State,
     pub conflicts: views::conflicts::State,
     pub settings_view: views::settings::State,
+    pub github: views::github::State,
+    pub gh: GhState,
     pub settings: Settings,
     /// Where `settings` is persisted; `None` keeps them in memory only.
     pub settings_path: Option<PathBuf>,
@@ -180,6 +224,8 @@ impl App {
             stash_view: Default::default(),
             conflicts: Default::default(),
             settings_view: Default::default(),
+            github: Default::default(),
+            gh: GhState::new(),
             settings,
             settings_path,
             popup: None,
@@ -204,6 +250,10 @@ impl App {
         app.refresh_all();
         if app.status.conflict_count() > 0 {
             app.tab = Tab::Conflicts;
+        }
+        // tests would start the real `gh`; they opt in with a fake one instead
+        if !cfg!(test) {
+            app.detect_gh();
         }
         app.sync();
         app
@@ -330,6 +380,7 @@ impl App {
             Tab::Stashes => views::stashes::sync(self),
             Tab::Conflicts => views::conflicts::sync(self),
             Tab::Settings => views::settings::sync(self),
+            Tab::Github => views::github::sync(self),
         }
     }
 
@@ -362,6 +413,7 @@ impl App {
         if new.mouse != self.settings.mouse {
             self.mouse_request = Some(new.mouse);
         }
+        let github_changed = new.github != self.settings.github;
         let diff_changed = new.context_lines != self.settings.context_lines
             || new.ignore_whitespace != self.settings.ignore_whitespace
             || new.unchanged != self.settings.unchanged;
@@ -377,8 +429,101 @@ impl App {
             self.history.diff_key = None;
             self.stash_view.loaded = None;
         }
+        if github_changed {
+            self.detect_gh();
+        }
         self.save_settings();
         self.sync();
+    }
+
+    // ------------------------------------------------------------ GitHub
+
+    /// Is the GitHub tab on offer?
+    pub fn github_ready(&self) -> bool {
+        self.settings.github && self.gh.avail.ready().is_some()
+    }
+
+    /// The tabs that are shown: GitHub only appears while `gh` can be used.
+    pub fn tabs(&self) -> Vec<Tab> {
+        Tab::ALL
+            .iter()
+            .copied()
+            .filter(|t| *t != Tab::Github || self.github_ready())
+            .collect()
+    }
+
+    /// A `gh` client for the repository, when GitHub features are available.
+    pub fn gh_client(&self) -> Option<Gh> {
+        let info = self.gh.avail.ready()?;
+        Some(Gh::new(&self.git.root, &self.gh.program).for_repo(info))
+    }
+
+    /// Find out (in the background) whether `gh` is installed, logged in and has a GitHub
+    /// remote to talk to.
+    pub fn detect_gh(&mut self) {
+        if !self.settings.github {
+            self.apply_gh_status(self.gh.detect_gen + 1, Availability::Disabled);
+            return;
+        }
+        self.gh.detect_gen += 1;
+        let generation = self.gh.detect_gen;
+        let (root, program) = (self.git.root.clone(), self.gh.program.clone());
+        let has_remotes = !self.remotes.is_empty();
+        if self.jobs.enabled {
+            self.gh.detecting = true;
+            let tx = self.jobs.tx.clone();
+            thread::spawn(move || {
+                let avail = gh::detect(&root, &program, has_remotes);
+                let _ = tx.send(JobResult::GhStatus { generation, avail });
+            });
+        } else {
+            let avail = gh::detect(&root, &program, has_remotes);
+            self.apply_gh_status(generation, avail);
+        }
+    }
+
+    pub fn apply_gh_status(&mut self, generation: u64, avail: Availability) {
+        if generation < self.gh.detect_gen {
+            return; // a newer check is on its way
+        }
+        self.gh.detect_gen = generation;
+        self.gh.detecting = false;
+        // a network hiccup is no reason to take the tab away: its lists say what failed
+        if let Availability::Unreachable(why) = &avail
+            && self.github_ready()
+        {
+            self.flash_err(format!("Could not reach GitHub: {why}"));
+            return;
+        }
+        let changed = self.gh.avail != avail;
+        self.gh.avail = avail;
+        if changed {
+            views::github::reset(self);
+        }
+        if self.tab == Tab::Github && !self.github_ready() {
+            self.tab = Tab::Changes;
+            self.flash_info("GitHub is no longer available");
+        }
+    }
+
+    /// `gh auth login` needs the terminal for its questions: suspend the screen for it.
+    pub fn login_gh(&mut self) {
+        let mut args: Vec<String> = vec!["auth".into(), "login".into()];
+        let host = self
+            .git
+            .remote_details()
+            .iter()
+            .find(|r| r.name == "origin")
+            .or(self.git.remote_details().first())
+            .and_then(|r| gh::host_of(&r.fetch_url))
+            .filter(|h| h != "github.com");
+        if let Some(h) = host {
+            args.extend(["--hostname".into(), h]);
+        }
+        self.external = Some(External::Command {
+            program: self.gh.program.clone(),
+            args,
+        });
     }
 
     /// Write the settings file (when there is one).
@@ -410,6 +555,14 @@ impl App {
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.sync();
+    }
+
+    /// Move to the next (or previous) tab that is shown.
+    fn step_tab(&mut self, dir: isize) {
+        let tabs = self.tabs();
+        let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0) as isize;
+        let next = (at + dir).rem_euclid(tabs.len() as isize) as usize;
+        self.set_tab(tabs[next]);
     }
 
     // -------------------------------------------------------------- tick
@@ -451,6 +604,9 @@ impl App {
         if self.tab == Tab::History {
             views::history::poll(self);
         }
+        if self.tab == Tab::Github {
+            views::github::poll(self);
+        }
     }
 
     /// Draw one frame into an off-screen buffer so the hit regions exist (tests only).
@@ -477,6 +633,10 @@ impl App {
                 JobResult::Log { scope, limit, rows } => {
                     views::history::on_log(self, scope, limit, rows)
                 }
+                JobResult::GhStatus { generation, avail } => {
+                    self.apply_gh_status(generation, avail)
+                }
+                JobResult::Gh(job) => views::github::on_job(self, job),
             }
         }
         if any {
@@ -493,7 +653,11 @@ impl App {
     /// How long the main loop may sleep: short while something is loading so the spinner and
     /// results show up promptly.
     pub fn poll_wait(&self) -> Duration {
-        if views::history::busy(&self.history) || self.highlighting() {
+        if views::history::busy(&self.history)
+            || self.highlighting()
+            || self.gh.detecting
+            || (self.tab == Tab::Github && views::github::busy(self))
+        {
             Duration::from_millis(15)
         } else if self.task.is_some() {
             Duration::from_millis(40)
@@ -507,6 +671,7 @@ impl App {
         self.changes.diff.highlighting()
             || self.history.diff.highlighting()
             || self.stash_view.diff.highlighting()
+            || self.github.pulls.diff.highlighting()
     }
 
     /// A local git operation is running: the work tree is changing, so input waits.
@@ -540,6 +705,7 @@ impl App {
             Tab::Stashes => views::stashes::on_key(self, key),
             Tab::Conflicts => views::conflicts::on_key(self, key),
             Tab::Settings => views::settings::on_key(self, key),
+            Tab::Github => views::github::on_key(self, key),
         };
         if !handled {
             self.global_key(key);
@@ -578,7 +744,11 @@ impl App {
                 }
             }
             KeyCode::Char('?') => self.popup = Some(Popup::Help(HelpPopup { scroll: 0 })),
-            KeyCode::Char(c @ '1'..='6') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
+            KeyCode::Char(c @ '1'..='7') => {
+                if let Some(tab) = self.tabs().get(c as usize - '1' as usize) {
+                    self.set_tab(*tab);
+                }
+            }
             KeyCode::Char('w') => self.toggle_diff_layout(),
             KeyCode::Char('z') => self.toggle_unchanged(),
             KeyCode::Char('<') => self.resize_key(Axis::Columns, -1),
@@ -586,14 +756,8 @@ impl App {
             KeyCode::Char('[') => self.resize_key(Axis::Rows, -1),
             KeyCode::Char(']') => self.resize_key(Axis::Rows, 1),
             KeyCode::Char('=') => self.reset_panes(),
-            KeyCode::Char('H') => {
-                let i = (self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len();
-                self.set_tab(Tab::ALL[i]);
-            }
-            KeyCode::Char('L') => {
-                let i = (self.tab.index() + 1) % Tab::ALL.len();
-                self.set_tab(Tab::ALL[i]);
-            }
+            KeyCode::Char('H') => self.step_tab(-1),
+            KeyCode::Char('L') => self.step_tab(1),
             KeyCode::Char('b') => self.open_switcher(),
             KeyCode::Char('f') => self.fetch(),
             KeyCode::Char('p') => self.pull(),
@@ -601,6 +765,11 @@ impl App {
             KeyCode::Char('r') => {
                 self.refresh_all();
                 self.flash_info("Refreshed");
+                // GitHub answers are cached: ask again, and look at `gh` again too
+                views::github::invalidate(self);
+                if self.settings.github {
+                    self.detect_gh();
+                }
             }
             KeyCode::Char('O') => {
                 let initial = self.git.root.display().to_string();
@@ -621,6 +790,13 @@ impl App {
         self.changes.loaded = None;
         self.refresh_all();
         self.sync();
+    }
+
+    /// Called after a program such as `gh auth login` returns: its result may change what
+    /// GitHub features are available.
+    pub fn after_command(&mut self) {
+        self.detect_gh();
+        self.flash_info("Checking GitHub…");
     }
 
     pub fn open_switcher(&mut self) {
@@ -734,7 +910,9 @@ impl App {
         match action {
             Action::Quit => self.should_quit = true,
             Action::Git(cmd) => self.run_cmd(cmd),
+            Action::Gh(cmd) => self.run_gh(cmd),
             Action::Seq(cmds) => self.run_seq(cmds),
+            Action::Steps(steps) => self.run_steps(steps),
             Action::Commit { message, amend } => self.do_commit(message, amend),
             Action::OpenRepo(p) => self.open_repo(&p),
             Action::BranchFilter(s) => {
@@ -796,6 +974,77 @@ impl App {
         });
     }
 
+    /// A `gh` command. It talks to GitHub, so it never pauses input, unless it also changes
+    /// the work tree (checking out a pull request).
+    fn run_gh(&mut self, cmd: GhCmd) {
+        let Some(gh) = self.gh_client() else {
+            self.flash_err("GitHub is not available (is gh installed and logged in?)");
+            return;
+        };
+        let (label, hint) = (cmd.progress(), cmd.busy_hint());
+        let blocking = cmd.touches_repo;
+        self.start_task(label, hint, blocking, false, move |_git, _report| {
+            let result = gh.run_args(&cmd.args, cmd.stdin.as_deref());
+            TaskDone::Gh { cmd, result }
+        });
+    }
+
+    /// Git and `gh` commands one after the other, stopping at the first failure.
+    fn run_steps(&mut self, steps: Vec<Step>) {
+        let Some(first) = steps.first() else { return };
+        let gh = self.gh_client();
+        if gh.is_none() && steps.iter().any(|s| matches!(s, Step::Gh(_))) {
+            self.flash_err("GitHub is not available (is gh installed and logged in?)");
+            return;
+        }
+        let label = match first {
+            Step::Git(c) => c.progress(),
+            Step::Gh(c) => c.progress(),
+        };
+        let blocking = steps.iter().any(|s| match s {
+            Step::Git(c) => !c.network,
+            Step::Gh(c) => c.touches_repo,
+        });
+        let hint = match steps.last() {
+            Some(Step::Git(c)) => c.busy_hint(),
+            Some(Step::Gh(c)) => c.busy_hint(),
+            None => "",
+        };
+        self.start_task(label, hint, blocking, false, move |git, report| {
+            let mut last = None;
+            let mut touched_git = false;
+            for step in steps {
+                let done = match step {
+                    Step::Git(cmd) => {
+                        report(cmd.progress());
+                        touched_git = true;
+                        let result = git.run_msg(&cmd.args, cmd.network);
+                        TaskDone::Cmd { cmd, result }
+                    }
+                    Step::Gh(mut cmd) => {
+                        report(cmd.progress());
+                        // an earlier git step (a push) changed what git shows
+                        cmd.touches_repo |= touched_git;
+                        let result = match &gh {
+                            Some(gh) => gh.run_args(&cmd.args, cmd.stdin.as_deref()),
+                            None => Err(anyhow::anyhow!("GitHub is not available")),
+                        };
+                        TaskDone::Gh { cmd, result }
+                    }
+                };
+                let failed = matches!(
+                    &done,
+                    TaskDone::Cmd { result: Err(_), .. } | TaskDone::Gh { result: Err(_), .. }
+                );
+                last = Some(done);
+                if failed {
+                    break;
+                }
+            }
+            last.expect("a sequence has at least one step")
+        });
+    }
+
     fn do_commit(&mut self, message: String, amend: bool) {
         let hint = "Running hooks and writing the commit.";
         self.start_task(
@@ -832,8 +1081,10 @@ impl App {
 
         if !(self.jobs.enabled || force_thread) {
             let done = work(&git, &|_| {});
-            let snapshot = Snapshot::fetch(&git, &scope, limit);
-            self.apply_snapshot(snapshot);
+            if done.refreshes_git() {
+                let snapshot = Snapshot::fetch(&git, &scope, limit);
+                self.apply_snapshot(snapshot);
+            }
             self.finish_task(done);
             return;
         }
@@ -845,9 +1096,11 @@ impl App {
                 let _ = step.send(TaskMsg::Step(text));
             };
             let done = work(&git, &report);
-            report("Refreshing…".to_string());
-            let snapshot = Snapshot::fetch(&git, &scope, limit);
-            let _ = tx.send(TaskMsg::Done(done, Box::new(snapshot)));
+            let snapshot = done.refreshes_git().then(|| {
+                report("Refreshing…".to_string());
+                Box::new(Snapshot::fetch(&git, &scope, limit))
+            });
+            let _ = tx.send(TaskMsg::Done(done, snapshot));
         });
         self.task = Some(Task {
             label,
@@ -873,7 +1126,9 @@ impl App {
                 }
                 Ok(TaskMsg::Done(done, snapshot)) => {
                     self.task = None;
-                    self.apply_snapshot(*snapshot);
+                    if let Some(snapshot) = snapshot {
+                        self.apply_snapshot(*snapshot);
+                    }
                     self.finish_task(done);
                     self.sync();
                     return;
@@ -892,7 +1147,76 @@ impl App {
         match done {
             TaskDone::Cmd { cmd, result } => self.finish_cmd(cmd, result),
             TaskDone::Commit { message, result } => self.finish_commit(message, result),
+            TaskDone::Gh { cmd, result } => self.finish_gh(cmd, result),
         }
+    }
+
+    fn finish_gh(&mut self, cmd: GhCmd, res: Result<String>) {
+        // whatever it was, what GitHub shows has probably changed
+        views::github::invalidate(self);
+        match res {
+            Ok(out) => {
+                if self.status.conflict_count() > 0 {
+                    self.go_to_conflicts(&format!("{} - conflicts need resolving", cmd.label));
+                    return;
+                }
+                // `gh pr create` and `gh issue create` end with the new link
+                let link = out.lines().last().filter(|l| l.starts_with("http"));
+                match link {
+                    Some(url) => self.flash_ok(format!("{} - {url}", cmd.label)),
+                    None => self.flash_ok(cmd.label.clone()),
+                }
+            }
+            Err(e) => {
+                if self.status.conflict_count() > 0 {
+                    self.go_to_conflicts(&format!("{} stopped: resolve the conflicts", cmd.verb()));
+                    return;
+                }
+                if !self.known_gh_error(&cmd, &e) {
+                    self.error_popup(format!("gh {} failed", cmd.verb()), e);
+                }
+            }
+        }
+    }
+
+    /// Recognise common `gh` failures and offer a way forward. Returns true when handled.
+    fn known_gh_error(&mut self, cmd: &GhCmd, err: &anyhow::Error) -> bool {
+        let text = err.to_string();
+        if gh::auth_required(err) {
+            self.popup = Some(Popup::Confirm(ConfirmPopup::new(
+                "GitHub login required",
+                "gh says you are not logged in.\n\nRun `gh auth login` now? cGit steps aside while it asks its questions.",
+                Action::Custom(Box::new(|app: &mut App| app.login_gh())),
+            )));
+            return true;
+        }
+        if cmd.verb() == "pr checkout"
+            && (text.contains("would be overwritten")
+                || text.contains("commit your changes or stash"))
+        {
+            let stash = GitCmd::new(
+                "Stashed changes",
+                &["stash", "push", "--include-untracked", "-m"],
+            )
+            .arg("cGit: auto-stash before checking out a pull request");
+            self.popup = Some(Popup::Confirm(ConfirmPopup::new(
+                "Local changes in the way",
+                "Checking out the pull request would overwrite your uncommitted changes.\n\nStash them (including untracked files) and check it out? \
+                 You can bring them back later from the Stashes tab.",
+                Action::Steps(vec![Step::Git(stash), Step::Gh(cmd.clone())]),
+            )));
+            return true;
+        }
+        if let Some(url) = &cmd.url
+            && cmd.args.iter().any(|a| a == "--web")
+        {
+            self.error_popup(
+                "Could not open the browser",
+                format!("{text}\n\nOpen this link yourself:\n{url}"),
+            );
+            return true;
+        }
+        false
     }
 
     fn finish_commit(&mut self, message: String, result: Result<String>) {

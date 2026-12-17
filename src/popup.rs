@@ -26,6 +26,8 @@ pub enum Popup {
     Message(MessagePopup),
     Help(HelpPopup),
     Commit(CommitPopup),
+    /// Several lines of text that become part of an action (a comment, a description).
+    Body(BodyPopup),
     Switcher(Switcher),
 }
 
@@ -38,6 +40,7 @@ impl Popup {
             Popup::Message(p) => p.on_key(key),
             Popup::Help(p) => p.on_key(key),
             Popup::Commit(p) => p.on_key(key),
+            Popup::Body(p) => p.on_key(key),
             Popup::Switcher(p) => p.on_key(key),
         }
     }
@@ -84,6 +87,7 @@ impl Popup {
             Popup::Message(p) => p.render(f, area, hits),
             Popup::Help(p) => p.render(f, area, hits),
             Popup::Commit(p) => p.render(f, area, hits),
+            Popup::Body(p) => p.render(f, area, hits),
             Popup::Switcher(p) => p.render(f, area, hits),
         }
     }
@@ -467,8 +471,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         "Global",
         &[
             (
-                "1-6 / H / L",
-                "switch tab (Changes, History, Branches, Stashes, Conflicts, Settings)",
+                "1-7 / H / L",
+                "switch tab (Changes, History, Branches, Stashes, Conflicts, Settings, GitHub)",
             ),
             (
                 "b",
@@ -601,6 +605,36 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("h l", "previous / next choice for diff options"),
             ("e  x", "edit / remove an identity value or remote URL"),
             ("a", "add a remote       R  rename       d  remove"),
+        ],
+    ),
+    (
+        "GitHub  (needs gh, logged in, with a GitHub remote)",
+        &[
+            (
+                ", .",
+                "previous / next section: pull requests, issues, actions",
+            ),
+            ("j k  Enter", "move / focus the right pane (Esc goes back)"),
+            ("s  a  /", "state / scope filter, search"),
+            ("Pull requests", ""),
+            (
+                "c  n",
+                "check out the pull request / open a new one (pushes first)",
+            ),
+            ("m  v  C", "merge (asks how)  /  review  /  comment"),
+            (
+                "e  x  R  u",
+                "edit  /  close or reopen  /  ready or draft  /  update branch",
+            ),
+            ("d  Tab", "show the diff / flip between diff and overview"),
+            ("Issues", ""),
+            ("n  C  x", "new issue  /  comment  /  close or reopen"),
+            ("B  e", "create and check out a branch for it  /  edit"),
+            ("Actions", ""),
+            ("v", "show the log (Esc goes back to the jobs)"),
+            ("R  F  X", "re-run  /  re-run failed jobs  /  cancel"),
+            ("W", "start a workflow on the current branch"),
+            ("o  y", "open in the browser / copy the link (all sections)"),
         ],
     ),
     (
@@ -855,6 +889,101 @@ impl CommitPopup {
     }
 }
 
+// ----------------------------------------------------------------- body text
+
+pub struct BodyPopup {
+    pub title: String,
+    pub hint: String,
+    pub editor: Editor,
+    pub allow_empty: bool,
+    pub error: Option<String>,
+    pub make: Box<dyn Fn(String) -> Action>,
+}
+
+impl BodyPopup {
+    pub fn new(
+        title: impl Into<String>,
+        hint: impl Into<String>,
+        initial: &str,
+        make: impl Fn(String) -> Action + 'static,
+    ) -> BodyPopup {
+        BodyPopup {
+            title: title.into(),
+            hint: hint.into(),
+            editor: Editor::multi(initial),
+            allow_empty: false,
+            error: None,
+            make: Box::new(make),
+        }
+    }
+
+    pub fn allow_empty(mut self) -> BodyPopup {
+        self.allow_empty = true;
+        self
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> Outcome {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => Outcome::Close,
+            KeyCode::Char('s') if ctrl => self.submit(),
+            KeyCode::Enter if alt => self.submit(),
+            _ => {
+                self.error = None;
+                self.editor.handle_key(key);
+                Outcome::Stay
+            }
+        }
+    }
+
+    fn submit(&mut self) -> Outcome {
+        let text = self.editor.text().trim().to_string();
+        if text.is_empty() && !self.allow_empty {
+            self.error = Some("This cannot be empty".to_string());
+            return Outcome::Stay;
+        }
+        Outcome::Do((self.make)(text))
+    }
+
+    fn render(&mut self, f: &mut Frame, area: Rect, hits: &mut Hits) {
+        let popup = area.centered(
+            Constraint::Length(area.width.min(90)),
+            Constraint::Length(area.height.min(18)),
+        );
+        f.render_widget(Clear, popup);
+        hits.add(popup, Hit::Area(Pane::Dialog));
+        let block = frame_block(&self.title, theme::ACCENT);
+        let inner = block.inner(popup);
+        f.render_widget(block, popup);
+        let [info, body, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        let mut spans = vec![Span::styled(format!(" {}", self.hint), theme::muted())];
+        if let Some(e) = &self.error {
+            spans.push(Span::styled(
+                format!("   ✗ {e}"),
+                Style::new().fg(theme::ERR),
+            ));
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), info);
+        let ed = Rect::new(
+            body.x + 1,
+            body.y,
+            body.width.saturating_sub(2),
+            body.height,
+        );
+        self.editor.render(f, ed, Style::new(), "Type here…");
+        f.render_widget(
+            Paragraph::new(key_hint(&[("Ctrl+S", "send"), ("Esc", "cancel")])),
+            Rect::new(footer.x + 1, footer.y, footer.width.saturating_sub(1), 1),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,6 +1028,33 @@ mod tests {
         p.on_key(press('t', KeyModifiers::CONTROL));
         assert!(p.amend);
         assert_eq!(p.editor.text(), "previous msg");
+    }
+
+    #[test]
+    fn body_popup_sends_the_trimmed_text_and_refuses_nothing() {
+        let mut p = BodyPopup::new("t", "h", "", |text| {
+            assert_eq!(text, "line one\nline two");
+            Action::Quit
+        });
+        assert!(matches!(
+            p.on_key(press('s', KeyModifiers::CONTROL)),
+            Outcome::Stay
+        ));
+        assert!(p.error.is_some(), "an empty body is refused");
+        p.editor.set_text("\nline one\nline two\n\n");
+        assert!(matches!(
+            p.on_key(press('s', KeyModifiers::CONTROL)),
+            Outcome::Do(Action::Quit)
+        ));
+        let mut empty_ok = BodyPopup::new("t", "h", "", |_| Action::Quit).allow_empty();
+        assert!(matches!(
+            empty_ok.on_key(press('s', KeyModifiers::CONTROL)),
+            Outcome::Do(_)
+        ));
+        assert!(matches!(
+            empty_ok.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Outcome::Close
+        ));
     }
 
     #[test]

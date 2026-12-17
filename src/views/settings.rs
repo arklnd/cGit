@@ -8,6 +8,7 @@ use ratatui::widgets::{ListItem, Paragraph, Wrap};
 use crate::action::{Action, GitCmd};
 use crate::app::{App, Tab};
 use crate::diffview;
+use crate::gh::Availability;
 use crate::git::BranchKind;
 use crate::git::config::{ConfigScope, Identity, Remote};
 use crate::git::diff::LineKind;
@@ -63,6 +64,9 @@ pub enum Row {
     Markers,
     Mouse,
     PaneSizes,
+    /// What `gh` can do here: installed, logged in, which repository.
+    GithubStatus,
+    GithubEnabled,
     Remote(usize),
     AddRemote,
 }
@@ -111,6 +115,8 @@ pub fn rows(st: &State) -> Vec<Row> {
     ];
     r.extend((0..st.remotes.len()).map(Row::Remote));
     r.push(Row::AddRemote);
+    // last: the git settings come first, and this group is about an optional add-on
+    r.extend([Row::Header("GitHub"), Row::GithubStatus, Row::GithubEnabled]);
     r
 }
 
@@ -136,6 +142,7 @@ pub fn is_option_row(st: &State, index: usize) -> bool {
                 | Row::HighlightWords
                 | Row::Markers
                 | Row::Mouse
+                | Row::GithubEnabled
         )
     )
 }
@@ -244,7 +251,26 @@ fn activate(app: &mut App, row: Row) {
         Row::Identity(f, s) => edit_identity(app, f, s),
         Row::Remote(i) => fetch_remote(app, i),
         Row::AddRemote => add_remote(app),
+        Row::GithubStatus => github_status(app),
         other => adjust(app, &other, 1),
+    }
+}
+
+/// Enter on the GitHub status: fix what is missing, or check again.
+fn github_status(app: &mut App) {
+    match app.gh.avail {
+        Availability::NotLoggedIn => app.login_gh(),
+        Availability::Disabled => app.flash_info("Switch on GitHub integration below first"),
+        Availability::Missing => {
+            app.detect_gh();
+            app.flash_info(
+                "Install the GitHub CLI from https://cli.github.com, then press Enter again",
+            );
+        }
+        _ => {
+            app.detect_gh();
+            app.flash_info("Checking GitHub…");
+        }
     }
 }
 
@@ -263,6 +289,7 @@ fn adjust(app: &mut App, row: &Row, dir: isize) {
         Row::HighlightWords => s.side_by_side.words = !s.side_by_side.words,
         Row::Markers => s.side_by_side.markers = !s.side_by_side.markers,
         Row::Mouse => s.mouse = !s.mouse,
+        Row::GithubEnabled => s.github = !s.github,
         Row::PaneSizes => s.splits.reset_all(),
         _ => return,
     }
@@ -462,6 +489,7 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect) {
         settings: &app.settings,
         identity: &app.settings_view.identity,
         remotes: &app.settings_view.remotes,
+        gh: &app.gh.avail,
     };
     render_rows(
         f,
@@ -484,6 +512,7 @@ struct Ctx<'a> {
     settings: &'a Settings,
     identity: &'a Identity,
     remotes: &'a [Remote],
+    gh: &'a Availability,
 }
 
 /// A row that is a plain on/off switch.
@@ -622,6 +651,41 @@ fn row_line(ctx: &Ctx, row: &Row, w: usize, remote_name_w: usize) -> Line<'stati
                 Span::styled("[ ] off", theme::muted())
             },
         ]),
+        Row::GithubEnabled => switch_row("GitHub integration", s.github),
+        Row::GithubStatus => {
+            let (text, color) = match ctx.gh {
+                Availability::Ready(i) => (
+                    format!(
+                        "✓ {}{}",
+                        i.name_with_owner,
+                        i.user
+                            .as_deref()
+                            .map(|u| format!(" · @{u}"))
+                            .unwrap_or_default()
+                    ),
+                    theme::OK,
+                ),
+                Availability::Unknown => ("checking…".to_string(), theme::MUTED),
+                Availability::Disabled => ("switched off".to_string(), theme::MUTED),
+                Availability::Missing => ("gh not found".to_string(), theme::WARN),
+                Availability::NotLoggedIn => {
+                    ("not logged in (Enter to log in)".to_string(), theme::WARN)
+                }
+                Availability::NoGithubRemote => ("no GitHub remote".to_string(), theme::MUTED),
+                Availability::Unreachable(_) => (
+                    "cannot reach GitHub (Enter to retry)".to_string(),
+                    theme::ERR,
+                ),
+            };
+            Line::from(vec![
+                Span::raw("   "),
+                label("GitHub CLI", 20),
+                Span::styled(
+                    truncate(&text, w.saturating_sub(26)),
+                    Style::new().fg(color),
+                ),
+            ])
+        }
         Row::TabWidth => Line::from(vec![
             Span::raw("   "),
             label("Tab width", 20),
@@ -1060,6 +1124,56 @@ fn draw_details(app: &App, f: &mut Frame, area: Rect) {
                 ]));
             }
         }
+        Row::GithubEnabled => {
+            lines.push(bold("GitHub integration"));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "Adds a GitHub tab with pull requests, issues and workflow runs, using the `gh` command line. The tab only appears while gh is installed, logged in and this repository has a GitHub remote; the git tabs never depend on it.",
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[("Enter", "toggle")]));
+        }
+        Row::GithubStatus => {
+            let (head, detail) = crate::views::github::explain(&app.gh.avail);
+            lines.push(bold("GitHub CLI"));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                head,
+                Style::new().add_modifier(Modifier::BOLD),
+            ));
+            for l in detail.lines() {
+                lines.push(Line::styled(l.to_string(), theme::muted()));
+            }
+            if let Availability::Ready(i) = &app.gh.avail {
+                lines.push(Line::raw(""));
+                lines.push(kv("Base branch", i.default_branch.clone()));
+                if let Some(p) = &i.parent {
+                    lines.push(kv("Fork of", p.clone()));
+                }
+                let mut merge = Vec::new();
+                if i.squash_allowed {
+                    merge.push("squash");
+                }
+                if i.merge_allowed {
+                    merge.push("merge commit");
+                }
+                if i.rebase_allowed {
+                    merge.push("rebase");
+                }
+                lines.push(kv("Merging", merge.join(", ")));
+                lines.push(kv(
+                    "Issues",
+                    if i.issues_enabled { "on" } else { "off" }.to_string(),
+                ));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "cGit never reads your token: every call goes through gh, so your gh login, host and proxy settings apply.",
+                theme::muted(),
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[("Enter", "log in / check again")]));
+        }
         Row::AddRemote => {
             lines.push(bold("Add a remote"));
             lines.push(Line::raw(""));
@@ -1160,7 +1274,7 @@ mod tests {
         press(&mut app, 'G');
         assert_eq!(
             rows(&app.settings_view)[app.settings_view.selected],
-            Row::AddRemote
+            Row::GithubEnabled
         );
         press(&mut app, 'g');
         assert!(matches!(
@@ -1884,6 +1998,7 @@ mod tests {
             settings: &app.settings,
             identity: &app.settings_view.identity,
             remotes: &app.settings_view.remotes,
+            gh: &app.gh.avail,
         }
     }
 

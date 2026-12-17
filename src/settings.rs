@@ -136,6 +136,8 @@ pub struct Settings {
     pub splits: Splits,
     /// Capture the mouse (click, wheel, drag). Off lets the terminal select text again.
     pub mouse: bool,
+    /// Offer the GitHub tab when the `gh` command line is installed and logged in.
+    pub github: bool,
 }
 
 impl Default for Settings {
@@ -150,6 +152,7 @@ impl Default for Settings {
             syntax_theme: syntax::DEFAULT_THEME.to_string(),
             splits: Splits::default(),
             mouse: true,
+            github: true,
         }
     }
 }
@@ -200,6 +203,7 @@ impl Settings {
                     }
                 }
                 "mouse" => s.mouse = v != "false",
+                "github" => s.github = v != "false",
                 "context_lines" => {
                     if let Ok(n) = v.parse::<u8>() {
                         s.context_lines = n.clamp(1, 20);
@@ -231,7 +235,8 @@ impl Settings {
              context_lines = {}\n\
              tab_width = {}\n\
              syntax_theme = {}\n\
-             mouse = {}\n",
+             mouse = {}\n\
+             github = {}\n",
             self.diff_layout.key(),
             self.side_by_side.align,
             self.side_by_side.hatch,
@@ -242,7 +247,8 @@ impl Settings {
             self.context_lines,
             self.tab_width,
             self.syntax_theme,
-            self.mouse
+            self.mouse,
+            self.github
         );
         text.push_str(&self.splits.serialize());
         text
@@ -300,6 +306,7 @@ mod tests {
                 sp
             },
             mouse: false,
+            github: false,
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
     }

@@ -46,10 +46,11 @@ pub enum Divider {
     Settings,
     /// Between the changed-files list and the diff of a commit.
     HistoryFiles,
+    Github,
 }
 
 impl Divider {
-    pub const ALL: [Divider; 7] = [
+    pub const ALL: [Divider; 8] = [
         Divider::Changes,
         Divider::History,
         Divider::Branches,
@@ -57,6 +58,7 @@ impl Divider {
         Divider::Conflicts,
         Divider::Settings,
         Divider::HistoryFiles,
+        Divider::Github,
     ];
 
     fn index(self) -> usize {
@@ -73,6 +75,7 @@ impl Divider {
             Divider::Conflicts => "split_conflicts",
             Divider::Settings => "split_settings",
             Divider::HistoryFiles => "split_history_files",
+            Divider::Github => "split_github",
         }
     }
 
@@ -93,6 +96,7 @@ impl Divider {
             (Tab::Stashes, Axis::Columns) => Some(Divider::Stashes),
             (Tab::Conflicts, Axis::Columns) => Some(Divider::Conflicts),
             (Tab::Settings, Axis::Columns) => Some(Divider::Settings),
+            (Tab::Github, Axis::Columns) => Some(Divider::Github),
             _ => None,
         }
     }
@@ -105,7 +109,7 @@ impl Divider {
 /// The sizes the user chose, in thousandths of the available width (or height); `None` keeps
 /// the built-in size.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Splits([Option<u16>; 7]);
+pub struct Splits([Option<u16>; 8]);
 
 impl Splits {
     pub fn get(&self, d: Divider) -> Option<u16> {

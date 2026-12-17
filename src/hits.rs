@@ -19,6 +19,12 @@ pub enum Pane {
     ConflictList,
     ConflictDoc,
     Settings,
+    /// The list of pull requests, issues or workflow runs.
+    GhList,
+    /// The text beside it: a description, comments, jobs, a log.
+    GhText,
+    /// The diff of a pull request.
+    GhDiff,
     Switcher,
     Menu,
     Help,
@@ -30,6 +36,8 @@ pub enum Pane {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hit {
     Tab(Tab),
+    /// A section of the GitHub tab (pull requests, issues, runs).
+    Section(usize),
     /// A selectable row; the number is the pane's own item index.
     Row(Pane, usize),
     /// Anywhere inside a pane.

@@ -3,6 +3,7 @@
 
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use crate::gh::{Availability, Issue, IssueDetail, Pr, PrFull, Run, RunDetail, Workflow};
 use crate::git::{Commit, log::LogScope};
 use crate::views::history::Detail;
 
@@ -23,6 +24,39 @@ pub enum JobResult {
         limit: usize,
         rows: Result<Vec<Commit>, String>,
     },
+    /// Whether `gh` can be used here; `generation` tells a stale answer from the latest one.
+    GhStatus {
+        generation: u64,
+        avail: Availability,
+    },
+    Gh(GhJob),
+}
+
+/// What a background `gh` query brought back.
+pub struct GhJob {
+    /// The cache generation it was asked under; answers from before a refresh are dropped.
+    pub generation: u64,
+    /// What was asked, e.g. `pr:12@2026-12-16T10:43:22Z`.
+    pub key: String,
+    pub data: Result<GhData, GhError>,
+}
+
+pub struct GhError {
+    pub message: String,
+    /// gh wants the user to log in.
+    pub auth: bool,
+}
+
+pub enum GhData {
+    Pulls(Vec<Pr>),
+    PrDetail(Box<PrFull>),
+    PrDiff(String),
+    Issues(Vec<Issue>),
+    IssueDetail(Box<IssueDetail>),
+    Runs(Vec<Run>),
+    RunDetail(Box<RunDetail>),
+    RunLog(String),
+    Workflows(Vec<Workflow>),
 }
 
 pub struct Jobs {

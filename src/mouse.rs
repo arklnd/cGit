@@ -67,6 +67,11 @@ impl App {
                 }
             }
             Hit::Tab(tab) => self.set_tab(tab),
+            Hit::Section(i) => {
+                if let Some(section) = views::github::Section::ALL.get(i) {
+                    views::github::set_section(self, *section);
+                }
+            }
             Hit::Layout => self.toggle_diff_layout(),
             Hit::Unchanged => self.toggle_unchanged(),
             Hit::Bar(pane) => {
@@ -165,6 +170,7 @@ impl App {
                 self.conflicts.hunk = index;
                 self.conflicts.focus = views::conflicts::Focus::Doc;
             }
+            Pane::GhList => views::github::click_row(self, index, double),
             Pane::Settings => {
                 self.settings_view.selected = index;
                 // options and toggles act on a single click, like a checkbox
@@ -204,6 +210,7 @@ impl App {
             Pane::ConflictDoc if self.conflicts.doc.is_some() => {
                 self.conflicts.focus = views::conflicts::Focus::Doc;
             }
+            Pane::GhList | Pane::GhText | Pane::GhDiff => views::github::click_pane(self, pane, y),
             _ => {}
         }
     }
@@ -218,6 +225,9 @@ impl App {
             Pane::StashList => self.stash_view.scroll.set_ratio(ratio),
             Pane::ConflictList => self.conflicts.list_scroll.set_ratio(ratio),
             Pane::Settings => self.settings_view.scroll.set_ratio(ratio),
+            Pane::GhList | Pane::GhText | Pane::GhDiff => {
+                views::github::scroll_to(self, pane, ratio)
+            }
             Pane::ChangesDiff => self.changes.diff.set_scroll_ratio(ratio),
             Pane::HistoryDiff => self.history.diff.set_scroll_ratio(ratio),
             Pane::StashDiff => self.stash_view.diff.set_scroll_ratio(ratio),
@@ -238,6 +248,7 @@ impl App {
             Pane::ChangesDiff => self.changes.diff.set_hscroll_ratio(ratio),
             Pane::HistoryDiff => self.history.diff.set_hscroll_ratio(ratio),
             Pane::StashDiff => self.stash_view.diff.set_hscroll_ratio(ratio),
+            Pane::GhDiff => self.github.pulls.diff.set_hscroll_ratio(ratio),
             _ => {}
         }
     }
@@ -263,6 +274,7 @@ impl App {
             Pane::StashList => self.stash_view.scroll.by(delta),
             Pane::ConflictList => self.conflicts.list_scroll.by(delta),
             Pane::Settings => self.settings_view.scroll.by(delta),
+            Pane::GhList | Pane::GhText | Pane::GhDiff => views::github::wheel(self, pane, delta),
             Pane::ChangesDiff => self.changes.diff.scroll_by(delta),
             Pane::HistoryDiff => self.history.diff.scroll_by(delta),
             Pane::StashDiff => self.stash_view.diff.scroll_by(delta),
@@ -291,13 +303,14 @@ impl App {
             Some(Pane::ChangesDiff) => self.changes.diff.hscroll_by(delta),
             Some(Pane::HistoryDiff) => self.history.diff.hscroll_by(delta),
             Some(Pane::StashDiff) => self.stash_view.diff.hscroll_by(delta),
+            Some(Pane::GhDiff) => self.github.pulls.diff.hscroll_by(delta),
             _ => {}
         }
     }
 }
 
 /// Select the hunk under screen row `y`.
-fn click_diff(diff: &mut crate::diffview::DiffView, y: u16) {
+pub fn click_diff(diff: &mut crate::diffview::DiffView, y: u16) {
     let inner = diff.inner;
     if y >= inner.y && y < inner.y + inner.height {
         diff.click_row((y - inner.y) as usize);

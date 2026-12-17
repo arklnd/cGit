@@ -1,6 +1,7 @@
 pub mod branches;
 pub mod changes;
 pub mod conflicts;
+pub mod github;
 pub mod history;
 pub mod settings;
 pub mod stashes;

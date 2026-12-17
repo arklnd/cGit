@@ -273,7 +273,9 @@ identity settings and keeps your commit message for when you are back.
   the hand-overs are worked out from the clock: a job that started after another one finished
   follows it. That matches the usual `needs:` chains and fan-outs and can only be wrong when a
   job waited for a free runner, which is why the view says it is worked out. Dots are coloured
-  by how the job or step went; more than ten lanes (a wide matrix) fall back to a plain list.
+  by how the job or step went. Every job and step is always drawn; when a wide matrix runs more
+  jobs in parallel than there is room for lanes (it depends on the width of the pane), the
+  hand-overs around the widest ones are left out, and the view says so.
 * **Pushing stays git's job.** Creating a pull request on an unpushed branch runs
   `git push --set-upstream` first, then `gh pr create`, as two steps of one action.
 * **A failing network does not take the tab away.** If `gh` stops answering the lists say so and

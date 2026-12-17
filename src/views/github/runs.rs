@@ -18,7 +18,6 @@ use crate::action::{Action, GhCmd};
 use crate::app::App;
 use crate::cache::Lru;
 use crate::gh::model::now_secs;
-use crate::gh::model::status_bucket;
 use crate::gh::query::{Paged, RunQuery, RunScope, RunStatus};
 use crate::gh::{Bucket, Run, RunDetail, Workflow, ago};
 use crate::hits::Pane;
@@ -52,6 +51,8 @@ pub struct State {
     pub text: TextView,
     pub detail: Option<RunDetail>,
     pub detail_error: Option<String>,
+    /// Width of the right pane as of the last draw: how many lanes the graph may use depends on it.
+    cols: usize,
     /// When the jobs of an unfinished run were last fetched.
     detail_at: Option<Instant>,
     shown: Option<String>,
@@ -305,7 +306,12 @@ fn conclusion_text(run: &Run) -> String {
     }
 }
 
-fn jobs_text(run: &Run, detail: Option<&RunDetail>, error: Option<&str>) -> Vec<TLine> {
+fn jobs_text(
+    run: &Run,
+    detail: Option<&RunDetail>,
+    error: Option<&str>,
+    cols: usize,
+) -> Vec<TLine> {
     let mut out = vec![TLine::Text(run.display_title.clone(), theme::bold())];
     let (g, color) = bucket_style(run.bucket());
     out.push(TLine::Spans(Line::from(vec![Span::styled(
@@ -338,45 +344,26 @@ fn jobs_text(run: &Run, detail: Option<&RunDetail>, error: Option<&str>) -> Vec<
         }
         return out;
     };
-    let mut heading = vec![Span::styled(
+    let heading = vec![Span::styled(
         format!("Jobs ({})", d.jobs.len()),
         Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
     )];
-    match pipeline::lines(&d.jobs, now_secs()) {
-        Some((graph, inferred)) => {
-            if inferred {
-                heading.push(Span::styled(
-                    "  what follows what is worked out from the start and finish times",
-                    theme::muted(),
-                ));
-            }
-            out.push(TLine::Spans(Line::from(heading)));
-            out.extend(graph);
+    let (graph, notes) = pipeline::lines(&d.jobs, now_secs(), pipeline::lane_budget(cols));
+    out.push(TLine::Spans(Line::from(heading)));
+    if notes.inferred || notes.thinned {
+        let mut why =
+            String::from("What follows what is worked out from the start and finish times.");
+        if notes.thinned {
+            why.push_str(" Some hand-overs are not drawn: too many jobs run in parallel to fit.");
         }
-        None => {
-            // too many parallel jobs for lanes: a plain list
-            out.push(TLine::Spans(Line::from(heading)));
-            for job in &d.jobs {
-                out.push(TLine::Spans(Line::from(vec![
-                    Span::raw("  "),
-                    glyph(status_bucket(&job.status, &job.conclusion)),
-                    Span::styled(job.name.clone(), theme::bold()),
-                ])));
-                for step in &job.steps {
-                    out.push(TLine::Spans(Line::from(vec![
-                        Span::raw("      "),
-                        glyph(status_bucket(&step.status, &step.conclusion)),
-                        Span::raw(step.name.clone()),
-                    ])));
-                }
-            }
-        }
+        out.push(TLine::muted(why));
     }
+    out.extend(graph);
     out
 }
 
 fn rebuild_text(st: &mut State, run: &Run, top: bool) {
-    let lines = jobs_text(run, st.detail.as_ref(), st.detail_error.as_deref());
+    let lines = jobs_text(run, st.detail.as_ref(), st.detail_error.as_deref(), st.cols);
     st.text.set(lines, top);
 }
 
@@ -625,6 +612,17 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         "No workflow runs. Press s or a to change the filter.",
         row,
     );
+
+    // the graph of the jobs is drawn for the width it has to fit in
+    let cols = right.width.saturating_sub(3) as usize;
+    if app.github.runs.cols != cols {
+        app.github.runs.cols = cols;
+        if app.github.runs.mode == Mode::Jobs
+            && let Some(run) = current(app)
+        {
+            rebuild_text(&mut app.github.runs, &run, false);
+        }
+    }
 
     let detail_focus = app.github.runs.focus == Focus::Detail;
     let ttl = match (current(app), app.github.runs.mode) {

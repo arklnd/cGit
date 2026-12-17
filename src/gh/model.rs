@@ -387,17 +387,6 @@ pub struct Job {
     pub steps: Vec<Step>,
 }
 
-pub fn status_bucket(status: &str, conclusion: &str) -> Bucket {
-    if status != "completed" {
-        return Bucket::Pending;
-    }
-    match conclusion {
-        "success" | "neutral" => Bucket::Pass,
-        "skipped" => Bucket::Skip,
-        _ => Bucket::Fail,
-    }
-}
-
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct RunDetail {
     #[serde(default, deserialize_with = "nz")]

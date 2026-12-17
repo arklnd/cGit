@@ -19,9 +19,6 @@ use crate::graph;
 use crate::graphview;
 use crate::theme;
 
-/// More lanes than this (a wide matrix) would leave no room for the names.
-const MAX_LANES: usize = 10;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
     Done,
@@ -151,21 +148,39 @@ fn step_id(i: usize, n: usize) -> String {
     format!("j{i}s{n}")
 }
 
-/// The rows of the graph, and whether any hand-over between jobs was drawn (those are the part
-/// that is worked out rather than known). None when there are too many lanes to draw.
-pub fn lines(jobs: &[Job], now: i64) -> Option<(Vec<TLine>, bool)> {
-    let (order, parents) = dependencies(jobs);
+/// What the heading should admit about the graph.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Notes {
+    /// Some hand-over between jobs was drawn (those are worked out rather than known).
+    pub inferred: bool,
+    /// Some were left out because the jobs in parallel would not fit next to their names.
+    pub thinned: bool,
+}
+
+/// How many lanes fit next to the names in a pane `cols` columns wide.
+pub fn lane_budget(cols: usize) -> usize {
+    if cols == 0 {
+        10
+    } else {
+        (cols.saturating_sub(32) / 2).clamp(3, 16)
+    }
+}
+
+/// The rows the graph is drawn from: every job and every step, in order.
+fn nodes_of(
+    jobs: &[Job],
+    order: &[usize],
+    parents: &[Vec<usize>],
+) -> (Vec<(String, Vec<String>)>, Vec<Kind>) {
     let mut followers: Vec<Vec<usize>> = vec![Vec::new(); jobs.len()];
-    for &b in &order {
+    for &b in order {
         for &a in &parents[b] {
             followers[a].push(b);
         }
     }
-    let inferred = parents.iter().any(|p| !p.is_empty());
-
     let mut nodes: Vec<(String, Vec<String>)> = Vec::new();
     let mut kinds: Vec<Kind> = Vec::new();
-    for &i in &order {
+    for &i in order {
         let after: Vec<String> = followers[i].iter().map(|&f| job_id(f)).collect();
         let steps = jobs[i].steps.len();
         let first = if steps == 0 {
@@ -185,11 +200,54 @@ pub fn lines(jobs: &[Job], now: i64) -> Option<(Vec<TLine>, bool)> {
             kinds.push(Kind::Step(i, n));
         }
     }
+    (nodes, kinds)
+}
 
-    let g = graph::layout_nodes(nodes.iter().map(|(id, p)| (id.as_str(), p.as_slice())));
-    if g.lanes > MAX_LANES {
-        return None;
+/// Leave out the hand-overs of the job with the most of them: a wide fan-out or fan-in is what
+/// needs the lanes. False when there is no such job left.
+fn thin(parents: &mut [Vec<usize>]) -> bool {
+    let mut followers = vec![0usize; parents.len()];
+    for p in parents.iter() {
+        for &a in p {
+            followers[a] += 1;
+        }
     }
+    let wide_in = (0..parents.len()).max_by_key(|&i| parents[i].len());
+    let wide_out = (0..parents.len()).max_by_key(|&i| followers[i]);
+    let (Some(i), Some(o)) = (wide_in, wide_out) else {
+        return false;
+    };
+    if parents[i].len() < 2 && followers[o] < 2 {
+        // only single chains are left, interleaved: none of it is worth the lanes
+        let any = parents.iter().any(|p| !p.is_empty());
+        parents.iter_mut().for_each(|p| p.clear());
+        return any;
+    }
+    if followers[o] >= parents[i].len() {
+        parents.iter_mut().for_each(|p| p.retain(|&a| a != o));
+    } else {
+        parents[i].clear();
+    }
+    true
+}
+
+/// The rows of the graph. It always shows every job and step; when the jobs in parallel would
+/// need more than `max_lanes` lanes, the hand-overs around the widest ones are left out.
+pub fn lines(jobs: &[Job], now: i64, max_lanes: usize) -> (Vec<TLine>, Notes) {
+    let (order, mut parents) = dependencies(jobs);
+    let mut thinned = false;
+    let (g, kinds) = loop {
+        let (nodes, kinds) = nodes_of(jobs, &order, &parents);
+        let g = graph::layout_nodes(nodes.iter().map(|(id, p)| (id.as_str(), p.as_slice())));
+        if g.lanes <= max_lanes || !thin(&mut parents) {
+            break (g, kinds);
+        }
+        thinned = true;
+    };
+    let notes = Notes {
+        inferred: parents.iter().any(|p| !p.is_empty()),
+        thinned,
+    };
     let width = graphview::width_for(&g);
 
     let out = g
@@ -206,7 +264,7 @@ pub fn lines(jobs: &[Job], now: i64) -> Option<(Vec<TLine>, bool)> {
             TLine::Spans(Line::from(spans))
         })
         .collect();
-    Some((out, inferred))
+    (out, notes)
 }
 
 fn job_row(job: &Job, now: i64) -> (Option<char>, Style, Vec<Span<'static>>) {
@@ -337,7 +395,7 @@ mod tests {
     }
 
     fn picture(jobs: &[Job]) -> Vec<String> {
-        let (rows, _) = lines(jobs, 0).unwrap();
+        let (rows, _) = lines(jobs, 0, 10);
         rows.into_iter()
             .map(|l| match l {
                 TLine::Spans(line) => line.spans.iter().map(|s| s.content.as_ref()).collect(),
@@ -452,7 +510,7 @@ mod tests {
         j.status = "in_progress".into();
         j.completed_at = "0001-01-01T00:00:00Z".into();
         let now = when(&at(90)).unwrap();
-        let p = lines(&[j], now).unwrap().0;
+        let p = lines(&[j], now, 10).0;
         let TLine::Spans(line) = &p[0] else { panic!() };
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(
@@ -461,20 +519,97 @@ mod tests {
         );
     }
 
-    #[test]
-    fn too_many_jobs_following_one_fall_back_to_the_plain_list() {
-        // a setup job and a wide matrix after it: every matrix job needs its own lane
+    fn text_of(l: &TLine) -> String {
+        match l {
+            TLine::Spans(line) => line.spans.iter().map(|s| s.content.as_ref()).collect(),
+            _ => String::new(),
+        }
+    }
+
+    /// A setup job, `n` jobs in parallel after it, and a job that waits for all of them.
+    fn wide(n: usize) -> Vec<Job> {
         let mut jobs = vec![job("setup", "success", 0, 5, &["a"])];
-        jobs.extend((0..14).map(|i| job(&format!("matrix {i}"), "success", 9, 40, &["a", "b"])));
-        assert!(lines(&jobs, 0).is_none());
-        // a narrower one is drawn
-        jobs.truncate(5);
-        assert!(lines(&jobs, 0).is_some());
-        // and jobs that merely overlap never need more than one lane
-        let flat: Vec<Job> = (0..14)
-            .map(|i| job(&format!("m{i}"), "success", 0, 30, &["a"]))
-            .collect();
-        assert!(lines(&flat, 0).is_some());
+        jobs.extend((0..n).map(|i| job(&format!("matrix {i}"), "success", 9, 40, &["a", "b"])));
+        jobs.push(job("finish", "success", 45, 50, &["a"]));
+        jobs
+    }
+
+    #[test]
+    fn a_wide_matrix_is_still_a_graph_with_every_job_and_step() {
+        let jobs = wide(20);
+        let (rows, notes) = lines(&jobs, 0, 8);
+        // 22 jobs, 1 + 20 * 2 + 1 steps: nothing is left out
+        assert_eq!(rows.len(), 22 + 42);
+        let text: Vec<String> = rows.iter().map(text_of).collect();
+        for i in 0..20 {
+            assert!(text.iter().any(|r| r.contains(&format!("matrix {i}"))));
+        }
+        assert!(text.iter().all(|r| !r.trim().is_empty()));
+        assert!(notes.thinned, "and it says that hand-overs were left out");
+        // the dots are the graph's own: big for jobs, small for steps
+        assert_eq!(text.iter().filter(|r| r.contains('◉')).count(), 22);
+        // no more lanes than were allowed: the text starts at the same column everywhere
+        let start = |r: &String| r.chars().position(|c| c.is_alphabetic()).unwrap();
+        assert!(
+            text.iter().all(|r| start(r) <= 8 * 2 + 1),
+            "{}",
+            text.join("\n")
+        );
+    }
+
+    #[test]
+    fn what_fits_keeps_its_real_forks_and_joins() {
+        let jobs = wide(3);
+        let (rows, notes) = lines(&jobs, 0, 8);
+        let text: Vec<String> = rows.iter().map(text_of).collect();
+        assert!(!notes.thinned && notes.inferred);
+        assert!(text.iter().any(|r| r.contains('╮')) && text.iter().any(|r| r.contains('╯')));
+    }
+
+    #[test]
+    fn only_the_widest_hand_overs_are_dropped() {
+        // two fan-outs of different width: the wide one goes first, the small one stays
+        let mut jobs = vec![job("a", "success", 0, 5, &["x"])];
+        jobs.extend((0..2).map(|i| job(&format!("small {i}"), "success", 9, 20, &["x"])));
+        jobs.push(job("b", "success", 25, 30, &["x"]));
+        jobs.extend((0..9).map(|i| job(&format!("big {i}"), "success", 35, 60, &["x"])));
+        let (rows, notes) = lines(&jobs, 0, 4);
+        let text: Vec<String> = rows.iter().map(text_of).collect();
+        assert!(notes.thinned);
+        assert!(
+            text.iter().any(|r| r.contains('╮')),
+            "the small fork is still drawn"
+        );
+        let start = |r: &String| r.chars().position(|c| c.is_alphabetic()).unwrap();
+        assert!(text.iter().all(|r| start(r) <= 4 * 2 + 1));
+    }
+
+    #[test]
+    fn interleaved_chains_do_not_run_away_either() {
+        // five unrelated two-job chains that all start together
+        let mut jobs = Vec::new();
+        for i in 0..5 {
+            jobs.push(job(&format!("first {i}"), "success", i, 20 + i, &["x"]));
+        }
+        for i in 0..5 {
+            jobs.push(job(
+                &format!("second {i}"),
+                "success",
+                30 + i,
+                50 + i,
+                &["x"],
+            ));
+        }
+        let (rows, _) = lines(&jobs, 0, 3);
+        assert_eq!(rows.len(), 10 + 10);
+    }
+
+    #[test]
+    fn the_lane_budget_follows_the_width_of_the_pane() {
+        assert_eq!(lane_budget(0), 10);
+        assert_eq!(lane_budget(30), 3, "never fewer than three");
+        assert!(lane_budget(60) < lane_budget(100));
+        assert_eq!(lane_budget(400), 16);
     }
 
     #[test]
@@ -484,5 +619,43 @@ mod tests {
         assert_eq!(duration(60), "1m 00s");
         assert_eq!(duration(3725), "1h 02m");
         assert_eq!(duration(-5), "0s");
+    }
+
+    /// A real run, drawn for several pane widths.
+    /// `CGIT_SMOKE_REPO=tokio-rs/tokio CGIT_SMOKE_RUN=50121051183 cargo test real_run_graph -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs gh, a login and the network"]
+    fn real_run_graph() {
+        let repo = std::env::var("CGIT_SMOKE_REPO").unwrap();
+        let run: u64 = std::env::var("CGIT_SMOKE_RUN").unwrap().parse().unwrap();
+        let mut gh = crate::gh::Gh::new(
+            &std::env::current_dir().unwrap(),
+            std::path::Path::new("gh"),
+        );
+        gh.repo = Some(repo);
+        let detail = gh.run_detail(run).unwrap();
+        let steps: usize = detail.jobs.iter().map(|j| j.steps.len()).sum();
+        println!("{} jobs, {steps} steps", detail.jobs.len());
+        for cols in [50, 90, 140] {
+            let (rows, notes) = lines(
+                &detail.jobs,
+                crate::gh::model::now_secs(),
+                lane_budget(cols),
+            );
+            let width = rows
+                .first()
+                .map(text_of)
+                .map(|t| t.chars().take_while(|c| !c.is_alphabetic()).count());
+            println!(
+                "--- pane of {cols} columns: {} lanes at most, {} rows, {notes:?}, text starts at column {width:?}",
+                lane_budget(cols),
+                rows.len()
+            );
+            if cols == 90 {
+                for r in rows.iter().take(70) {
+                    println!("{}", text_of(r));
+                }
+            }
+        }
     }
 }

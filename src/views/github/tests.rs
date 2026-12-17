@@ -1278,6 +1278,58 @@ fn the_jobs_and_steps_of_a_run_are_drawn_as_a_graph() {
 }
 
 #[test]
+fn a_wide_matrix_is_a_graph_at_any_width_and_adapts_when_the_terminal_is_resized() {
+    let mut fx = setup();
+    let day = "2026-12-16T10";
+    let job = |name: &str, from: &str, to: &str| {
+        format!(
+            r#"{{"name":"{name}","status":"completed","conclusion":"success","startedAt":"{day}:{from}Z","completedAt":"{day}:{to}Z","steps":[{{"name":"Compile","status":"completed","conclusion":"success","startedAt":"{day}:{from}Z","completedAt":"{day}:{to}Z"}}]}}"#
+        )
+    };
+    let mut jobs = vec![job("setup", "00:00", "00:05")];
+    jobs.extend((0..12).map(|i| job(&format!("matrix {i}"), "00:09", "00:40")));
+    jobs.push(job("finish", "00:45", "00:50"));
+    fx.fake.reply(
+        "run view 55 --json",
+        &format!(r#"{{"jobs":[{}]}}"#, jobs.join(",")),
+        0,
+    );
+    open_github(&mut fx.app);
+    press(&mut fx.app, '.');
+    press(&mut fx.app, '.');
+
+    // wide: room for every fork, so they are all drawn
+    let wide = screen(&mut fx.app, 170, 60);
+    assert!(wide.contains("Jobs (14)"), "{wide}");
+    assert!(wide.contains("matrix 11") && wide.contains("finish"));
+    assert!(wide.contains('╮') && wide.contains('╯'), "{wide}");
+    assert!(!wide.contains("not drawn"), "{wide}");
+
+    // narrow: the same graph, with the widest hand-overs left out and a note about it
+    let narrow = screen(&mut fx.app, 70, 80);
+    assert!(narrow.contains("Jobs (14)"), "{narrow}");
+    for i in 0..12 {
+        assert!(
+            narrow.contains(&format!("matrix {i}")),
+            "matrix {i} is there:\n{narrow}"
+        );
+    }
+    assert!(
+        narrow.contains("◉") && narrow.contains("Compile"),
+        "{narrow}"
+    );
+    assert!(narrow.contains("not drawn"), "{narrow}");
+    assert!(!narrow.contains("Jobs (14) ✓"), "it is not the plain list");
+
+    // and back again: drawn for the room there is now
+    let again = screen(&mut fx.app, 170, 60);
+    assert!(
+        !again.contains("not drawn") && again.contains('╯'),
+        "{again}"
+    );
+}
+
+#[test]
 fn a_workflow_can_be_started_on_the_current_branch() {
     let mut fx = setup();
     open_github(&mut fx.app);

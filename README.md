@@ -15,6 +15,39 @@ Requires `git` on your `PATH`. The GitHub tab additionally needs [`gh`](https://
 (logged in with `gh auth login`) and a repository with a GitHub remote; without them it is simply
 not there and nothing else changes. Press `?` inside the app for the key reference.
 
+## Install and update
+
+| How | Install | Update |
+|---|---|---|
+| **Release download** (Linux and Windows, x86_64) | unpack the archive from the [Releases](https://github.com/arklnd/cGit/releases) page anywhere on your `PATH` | `cGit --update` |
+| **cargo** | `cargo binstall cGit` (downloads the release build) or `cargo install cGit` (compiles it) | run the same command again, or `cargo install-update cGit` (the cargo-update tool) |
+
+cGit looks for a newer release by itself, in the background, at most once a day. A note appears in
+the status bar and a `↑ 0.0.6` marker stays in the header until you update; nothing is downloaded
+or changed until you ask.
+
+```sh
+cGit --check-update                    # is there a newer version? changes nothing
+cGit --update                          # replace this copy with the newest release
+cGit --update --channel pre-release    # also consider the builds made for every push
+```
+
+* `--update` checks the download against the release's `SHA256SUMS.txt`, starts the new program
+  once to make sure it really is the expected version, and only then replaces the old one (on
+  Windows the running `.exe` is moved aside and removed when it exits). If anything fails the old
+  copy is left as it was.
+* It refuses to replace a copy that cargo, Homebrew, npm, Scoop, WinGet or a system package manager
+  put there, and tells you what to run instead; `CGIT_INSTALL_SOURCE=standalone|cargo|<name>`
+  overrides how that is worked out.
+* **Stable** (the default) means the releases made when the version in `Cargo.toml` changes;
+  **pre-release** also includes the builds made for every other push to master. Choose in
+  *Settings → Updates* (`update_channel` in `settings.conf`) or per run with `--channel`.
+* **Opting out:** *Settings → Updates → Check for updates* (`update_check = false`), or
+  `CGIT_NO_UPDATE_CHECK=1`; the automatic check is also skipped when `CI` is set. All it sends is an
+  ordinary HTTPS request for the list of releases of `arklnd/cGit` on GitHub, with a
+  `cGit/<version>` user agent. Proxies are taken from `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`. A
+  build made with `--no-default-features` contains no network code at all.
+
 ## Features
 
 | Tab | What it does |
@@ -23,7 +56,7 @@ not there and nothing else changes. Press `?` inside the app for the key referen
 | **2 History** | Commit graph drawn with rounded box characters (`●` commit, `○` merge, `◉` HEAD, `│ ╭ ╮ ╰ ╯ ├ ┤ ┬ ┴ ┼ ─` for lanes, forks, merges and crossings), one row per commit, one color per branch, plus branch/tag/remote badges. Commit details, per-file diffs with `+/−` counts, zoom mode, search, all-branches vs current-branch scope, older commits are paged in on demand, and details load in the background so scrolling stays smooth. Checkout, branch here, tag, cherry-pick, revert, reset (soft/mixed/hard), copy hash. |
 | **3 Branches** | Local, remote and tag lists with ahead/behind, what is unique to each side, switch, create, rename, delete (local, remote, tag), merge (ff / no-ff / squash), rebase. |
 | **4 Stashes** | List, preview the diff, new stash (includes untracked files), apply, pop, drop, branch from stash. |
-| **6 Settings** | **Git identity**: view and edit `user.name` / `user.email` for *this repository* and *globally*, see which one wins, remove a value. **Diff options**: unified or **side-by-side** layout, four independent **side-by-side** switches (**align lines**, so matching lines share a row even when a block was re-indented; **hatched gaps** where a side has no line; **word highlights** inside changed lines, worked out like VS Code does; **`+`/`-` markers** next to the line numbers: all off is the classic look, all on is the way VS Code shows a diff), **fold unchanged areas or show the whole file**, ignore whitespace, context lines, tab width and the **syntax colour theme** with a live preview (all global: they apply to every diff in every tab). **Interface**: turn mouse support on or off. **Remotes**: list, add, change URL, rename, remove, and fetch a single remote. **GitHub**: what `gh` can do here (not installed, not logged in, no GitHub remote, or ready as which user), `Enter` logs in, and a switch for the whole integration. |
+| **6 Settings** | **Git identity**: view and edit `user.name` / `user.email` for *this repository* and *globally*, see which one wins, remove a value. **Diff options**: unified or **side-by-side** layout, four independent **side-by-side** switches (**align lines**, so matching lines share a row even when a block was re-indented; **hatched gaps** where a side has no line; **word highlights** inside changed lines, worked out like VS Code does; **`+`/`-` markers** next to the line numbers: all off is the classic look, all on is the way VS Code shows a diff), **fold unchanged areas or show the whole file**, ignore whitespace, context lines, tab width and the **syntax colour theme** with a live preview (all global: they apply to every diff in every tab). **Interface**: turn mouse support on or off. **Updates**: whether a newer cGit exists (Enter checks again), switch the daily check off, choose stable or pre-release builds. **Remotes**: list, add, change URL, rename, remove, and fetch a single remote. **GitHub**: what `gh` can do here (not installed, not logged in, no GitHub remote, or ready as which user), `Enter` logs in, and a switch for the whole integration. |
 | **5 Conflicts** | Resolve each hunk with *current / incoming / both / neither*, undo, save and stage; take a whole side; keep/remove files for delete conflicts; continue, abort or skip the running merge, rebase, cherry-pick or revert. Conflicts found after any operation take you here automatically. |
 | **7 GitHub** | Only shown when `gh` is installed, logged in and the repository has a GitHub remote. Three sections, switched with `,` `.` or by clicking: **Pull requests** (list with checks and review state, overview with description, comments, reviews, checks and files, the diff in cGit's own diff viewer; check out, **create one (the branch is pushed first)**, merge with the method you pick, approve / request changes / comment, edit title, description, labels and reviewers, close, reopen, draft ⇄ ready, update branch), **Issues** (list, description and comments; new, comment, close, reopen, edit, **create and check out a branch for the issue**) and **Actions** (workflow runs with their jobs and steps, the log of what failed, re-run, re-run failed jobs, cancel, start a workflow). Everything can also be opened in the browser or copied as a link. |
 | **Branch switcher** (`b`) | Fuzzy-searchable popup with match highlighting, All/Local/Remote/Tags filters, ahead/behind and last-commit preview. Remote branches become tracking branches, and typing an unknown name offers *Create branch*. |
@@ -194,6 +227,18 @@ identity settings and keeps your commit message for when you are back.
 * While *Ignore whitespace* is on, staging or discarding single hunks is disabled, because a hunk
   produced with `-w` would not apply cleanly to the file.
 
+* **Updating is the one thing cGit does over the network by itself.** Everything else goes
+  through `git` and `gh`, so your credentials, proxies and configuration apply. Updating needs an
+  HTTP client of its own: `git` cannot download a release file and `gh` is optional. It is confined
+  to `src/update/` and to the `self-update` cargo feature (on by default). TLS is `rustls` with
+  bundled root certificates and the `ring` provider, so there is no OpenSSL to find at run time
+  (`ring` compiles a little C and assembly, so building needs a C compiler). The list of releases
+  is cached next to `settings.conf` (`update-check.json`, or in your cache folder when there is no
+  config folder), so most starts need no network at all.
+  Pre-releases are ordered by publish date rather than version: the workflow tags a push made after
+  `v0.0.4` as `v0.0.4-pre.10`, which as a version sorts *below* `v0.0.4` although it is newer code.
+  Nothing published before the build you are running is ever offered, so a pre-release is never
+  "updated" to an older stable release.
 * **Backend is the `git` CLI**, not libgit2. Everything behaves exactly like your terminal git
   (hooks, config, credential helpers) and there is no C library to build. Output is parsed from
   stable formats (`status --porcelain=v2 -z`, `for-each-ref`, `log --graph`).
@@ -228,6 +273,7 @@ identity settings and keeps your commit message for when you are back.
 src/graph.rs   commit-graph lane layout; src/graphview.rs draws it with box characters
 src/git/       git wrapper + parsers (status, log graph, branches, diff, conflict markers, config)
 src/settings.rs  cGit's own display options and their file format
+src/update/    update check (cached), install-source detection, `--update`; the HTTP client lives here
 src/panes.rs   draggable pane borders: sizes, limits, mouse drag and resize keys
 src/views/     one module per tab: state, key handling, drawing
 src/gh/        the `gh` wrapper: running it, detecting what is possible, queries, serde models
@@ -247,7 +293,9 @@ src/app.rs     application state, refresh logic, command execution, error recove
 
 ```sh
 cargo test        # unit tests plus end-to-end flows against throw-away repositories
-                  # (real merges, stashes, bare remotes, hooks); no network needed
+                  # (real merges, stashes, bare remotes, hooks); no network needed. The update
+                  # tests download from a throw-away server on 127.0.0.1.
+cargo test --no-default-features   # the build without any network code
 cargo test dump_screens -- --ignored --nocapture            # prints rendered screens
 cargo test dump_settings_screens -- --ignored --nocapture   # settings + side-by-side diff
 cargo test perf_history -- --ignored --nocapture            # history scrolling: inline vs background
@@ -261,3 +309,10 @@ Interactive rebase editing, line-level staging, blame/file history, submodule an
 management. On the GitHub side: inline review comments on single diff lines, releases, labels
 and workflow management beyond starting a run, and hints about GitHub inside the git tabs (the
 pull request of a branch, offering a release for a new tag).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)
+at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for
+inclusion in cGit by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
+without any additional terms or conditions.

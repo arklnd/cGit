@@ -5,6 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use crate::gh::{Availability, Issue, IssueDetail, Pr, PrFull, Run, RunDetail, Workflow};
 use crate::git::{Commit, log::LogScope};
+use crate::update::CheckResult;
 use crate::views::history::Detail;
 
 pub enum JobResult {
@@ -30,6 +31,11 @@ pub enum JobResult {
         avail: Availability,
     },
     Gh(GhJob),
+    /// What a check for a newer cGit found; `manual` when somebody asked for it.
+    Update {
+        manual: bool,
+        result: CheckResult,
+    },
 }
 
 /// What a background `gh` query brought back.

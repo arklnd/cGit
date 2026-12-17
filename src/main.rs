@@ -19,6 +19,7 @@ mod switcher;
 mod syntax;
 mod theme;
 mod ui;
+mod update;
 mod util;
 mod views;
 mod vsdiff;
@@ -46,12 +47,25 @@ const USAGE: &str = "cGit - a terminal Git client
 
 USAGE:
     cGit [PATH]
+    cGit --check-update [--channel stable|pre-release]
+    cGit --update [--channel stable|pre-release]
 
 PATH is any folder inside a git repository (default: the current directory).
-Press ? inside the app for the full list of keys.";
+Press ? inside the app for the full list of keys.
+
+--check-update says whether a newer cGit exists; --update replaces this copy with it (only
+for a copy that was not installed by a package manager such as cargo or Homebrew).
+cGit looks for updates by itself at most once a day; turn that off in Settings, or set
+CGIT_NO_UPDATE_CHECK=1.";
 
 fn main() -> Result<()> {
-    let arg = std::env::args().nth(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first()
+        && update::cli::wants(first)
+    {
+        std::process::exit(update::cli::run(&args));
+    }
+    let arg = args.first().cloned();
     if let Some(a) = &arg {
         if a == "-h" || a == "--help" {
             println!("{USAGE}");
@@ -59,8 +73,7 @@ fn main() -> Result<()> {
         }
         if a == "-V" || a == "--version" {
             // CGIT_VERSION is set by the release workflow (e.g. to add a pre-release suffix).
-            let version = option_env!("CGIT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
-            println!("cGit {version}");
+            println!("cGit {}", update::current_version_str());
             return Ok(());
         }
     }

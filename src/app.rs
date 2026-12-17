@@ -22,6 +22,7 @@ use crate::settings::{Settings, Unchanged};
 use crate::snapshot::Snapshot;
 use crate::switcher::Switcher;
 use crate::syntax;
+use crate::update::{self, UpdateState};
 use crate::views;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -170,6 +171,7 @@ pub struct App {
     pub settings_view: views::settings::State,
     pub github: views::github::State,
     pub gh: GhState,
+    pub update: UpdateState,
     pub settings: Settings,
     /// Where `settings` is persisted; `None` keeps them in memory only.
     pub settings_path: Option<PathBuf>,
@@ -226,6 +228,7 @@ impl App {
             settings_view: Default::default(),
             github: Default::default(),
             gh: GhState::new(),
+            update: UpdateState::new(),
             settings,
             settings_path,
             popup: None,
@@ -254,6 +257,7 @@ impl App {
         // tests would start the real `gh`; they opt in with a fake one instead
         if !cfg!(test) {
             app.detect_gh();
+            app.check_updates(false);
         }
         app.sync();
         app
@@ -414,6 +418,8 @@ impl App {
             self.mouse_request = Some(new.mouse);
         }
         let github_changed = new.github != self.settings.github;
+        let channel_changed = new.update_channel != self.settings.update_channel;
+        let check_turned_on = new.update_check && !self.settings.update_check;
         let diff_changed = new.context_lines != self.settings.context_lines
             || new.ignore_whitespace != self.settings.ignore_whitespace
             || new.unchanged != self.settings.unchanged;
@@ -432,8 +438,77 @@ impl App {
         if github_changed {
             self.detect_gh();
         }
+        if channel_changed {
+            self.update.choose(self.settings.update_channel);
+        }
+        if check_turned_on {
+            self.check_updates(false);
+        }
         self.save_settings();
         self.sync();
+    }
+
+    // ----------------------------------------------------------- updates
+
+    /// Look for a newer cGit on a worker thread. The automatic check (`manual` false) respects
+    /// the setting and `CGIT_NO_UPDATE_CHECK`; one somebody asked for always runs.
+    pub fn check_updates(&mut self, manual: bool) {
+        if !cfg!(feature = "self-update") {
+            if manual {
+                self.flash_info("This build of cGit was made without update support");
+            }
+            return;
+        }
+        if self.update.checking || !self.jobs.enabled {
+            return;
+        }
+        if !manual && (!self.settings.update_check || update::background_check_disabled()) {
+            return;
+        }
+        self.update.checking = true;
+        let cache = update::cache_path(self.settings_path.as_deref());
+        let tx = self.jobs.tx.clone();
+        thread::spawn(move || {
+            let result = update::check(cache.as_deref(), manual, &update::Endpoints::default());
+            let _ = tx.send(JobResult::Update { manual, result });
+        });
+        if manual {
+            self.flash_info("Checking for updates…");
+        }
+    }
+
+    /// A check came back. A failure of the automatic one is not worth a message: being offline
+    /// is normal.
+    pub fn on_update_check(&mut self, result: update::CheckResult, manual: bool) {
+        self.update.checking = false;
+        match result.releases {
+            Ok(releases) => {
+                self.update.releases = releases;
+                self.update.checked_at = result.checked_at;
+                self.update.error = None;
+                self.update.choose(self.settings.update_channel);
+                match self.update.announcement() {
+                    Some(text) => {
+                        let tag = self.update.available.as_ref().map(|r| r.tag.clone());
+                        if manual || self.update.announced != tag {
+                            self.update.announced = tag;
+                            self.flash_info(text);
+                        }
+                    }
+                    None if manual => self.flash_ok(format!(
+                        "cGit {} is up to date",
+                        update::current_version_str()
+                    )),
+                    None => {}
+                }
+            }
+            Err(e) => {
+                if manual {
+                    self.flash_err(format!("Could not check for updates: {e}"));
+                }
+                self.update.error = Some(e);
+            }
+        }
     }
 
     // ------------------------------------------------------------ GitHub
@@ -637,6 +712,7 @@ impl App {
                     self.apply_gh_status(generation, avail)
                 }
                 JobResult::Gh(job) => views::github::on_job(self, job),
+                JobResult::Update { manual, result } => self.on_update_check(result, manual),
             }
         }
         if any {

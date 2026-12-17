@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::panes::Splits;
 use crate::syntax;
+use crate::update::Channel;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum DiffLayout {
@@ -138,6 +139,10 @@ pub struct Settings {
     pub mouse: bool,
     /// Offer the GitHub tab when the `gh` command line is installed and logged in.
     pub github: bool,
+    /// Look for a newer cGit in the background (at most once a day).
+    pub update_check: bool,
+    /// Which releases count as an update.
+    pub update_channel: Channel,
 }
 
 impl Default for Settings {
@@ -153,6 +158,8 @@ impl Default for Settings {
             splits: Splits::default(),
             mouse: true,
             github: true,
+            update_check: true,
+            update_channel: Channel::Stable,
         }
     }
 }
@@ -204,6 +211,12 @@ impl Settings {
                 }
                 "mouse" => s.mouse = v != "false",
                 "github" => s.github = v != "false",
+                "update_check" => s.update_check = v != "false",
+                "update_channel" => {
+                    if let Some(c) = Channel::parse(v) {
+                        s.update_channel = c;
+                    }
+                }
                 "context_lines" => {
                     if let Ok(n) = v.parse::<u8>() {
                         s.context_lines = n.clamp(1, 20);
@@ -236,7 +249,9 @@ impl Settings {
              tab_width = {}\n\
              syntax_theme = {}\n\
              mouse = {}\n\
-             github = {}\n",
+             github = {}\n\
+             update_check = {}\n\
+             update_channel = {}\n",
             self.diff_layout.key(),
             self.side_by_side.align,
             self.side_by_side.hatch,
@@ -248,7 +263,9 @@ impl Settings {
             self.tab_width,
             self.syntax_theme,
             self.mouse,
-            self.github
+            self.github,
+            self.update_check,
+            self.update_channel.key()
         );
         text.push_str(&self.splits.serialize());
         text
@@ -307,8 +324,30 @@ mod tests {
             },
             mouse: false,
             github: false,
+            update_check: false,
+            update_channel: Channel::Prerelease,
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
+    }
+
+    #[test]
+    fn update_settings_default_to_a_daily_check_of_stable_releases() {
+        let s = Settings::default();
+        assert!(s.update_check);
+        assert_eq!(s.update_channel, Channel::Stable);
+        let text = s.serialize();
+        assert!(text.contains("update_check = true"));
+        assert!(text.contains("update_channel = stable"));
+
+        let s = Settings::parse("update_check = false\nupdate_channel = pre-release\n");
+        assert!(!s.update_check);
+        assert_eq!(s.update_channel, Channel::Prerelease);
+        // an unknown channel keeps the default; a settings file from before this existed loads
+        assert_eq!(
+            Settings::parse("update_channel = nightly").update_channel,
+            Channel::Stable
+        );
+        assert!(Settings::parse("mouse = false").update_check);
     }
 
     #[test]

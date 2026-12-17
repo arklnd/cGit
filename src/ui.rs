@@ -193,7 +193,9 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    let left = Line::from(spans);
+    let left_width = left.width();
+    f.render_widget(Paragraph::new(left), area);
 
     if let Some(task) = &app.task {
         let elapsed = task.started.elapsed();
@@ -203,6 +205,24 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
                 .alignment(Alignment::Right),
             area,
         );
+    } else if app.settings.update_check
+        && let Some(release) = &app.update.available
+    {
+        // a reminder that stays until cGit is updated, if there is room for it
+        let chip = format!(" ↑ {} ", release.version);
+        if left_width + width(&chip) + 2 <= area.width as usize {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    chip,
+                    Style::new()
+                        .fg(Color::Black)
+                        .bg(theme::WARN)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .alignment(Alignment::Right),
+                area,
+            );
+        }
     }
 }
 
@@ -522,6 +542,46 @@ mod tests {
             assert!(screen.contains("cGit"), "tab {i}");
             assert!(screen.contains(tab.title()));
         }
+    }
+
+    #[test]
+    fn the_header_reminds_of_a_newer_version_until_it_is_installed() {
+        use crate::update::{CheckResult, Entry, releases_from_entries};
+        let r = demo_repo();
+        let mut app = App::new(r.git.clone());
+        let chip = "↑ 99.0.0";
+        assert!(!render(&mut app, 120, 20).contains(chip));
+
+        let newer = releases_from_entries(&[Entry {
+            tag_name: "v99.0.0".to_string(),
+            prerelease: false,
+            draft: false,
+            published_at: Some("2090-01-01T00:00:00Z".to_string()),
+        }]);
+        app.on_update_check(
+            CheckResult {
+                releases: Ok(newer),
+                checked_at: Some(0),
+            },
+            false,
+        );
+        let screen = render(&mut app, 120, 20);
+        let header = screen.lines().next().unwrap();
+        assert!(header.contains(chip), "{header}");
+        assert!(
+            header.contains("⎇ main"),
+            "the branch is still there: {header}"
+        );
+
+        // no room: the chip gives way instead of covering the branch
+        let narrow = render(&mut app, 24, 20);
+        assert!(!narrow.lines().next().unwrap().contains(chip));
+
+        // a person who turned the check off does not want to be reminded
+        let mut s = app.settings.clone();
+        s.update_check = false;
+        app.update_settings(s);
+        assert!(!render(&mut app, 120, 20).contains(chip));
     }
 
     #[test]

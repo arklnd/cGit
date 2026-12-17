@@ -20,6 +20,7 @@ use crate::settings::Settings;
 use crate::settings::{CONTEXT_CHOICES, DiffLayout, SideBySideOpts, TAB_CHOICES, Unchanged, cycle};
 use crate::syntax;
 use crate::theme;
+use crate::update::{self, Channel, UpdateState};
 use crate::util::{shorten_left, truncate, width};
 use crate::views::{pane_block, title};
 use crate::vsdiff;
@@ -64,6 +65,10 @@ pub enum Row {
     Markers,
     Mouse,
     PaneSizes,
+    /// Whether a newer cGit exists; Enter checks again.
+    UpdateStatus,
+    UpdateCheck,
+    UpdateChannel,
     /// What `gh` can do here: installed, logged in, which repository.
     GithubStatus,
     GithubEnabled,
@@ -115,8 +120,16 @@ pub fn rows(st: &State) -> Vec<Row> {
     ];
     r.extend((0..st.remotes.len()).map(Row::Remote));
     r.push(Row::AddRemote);
-    // last: the git settings come first, and this group is about an optional add-on
-    r.extend([Row::Header("GitHub"), Row::GithubStatus, Row::GithubEnabled]);
+    // last: the git settings come first, and these groups are about optional add-ons
+    r.extend([
+        Row::Header("Updates"),
+        Row::UpdateStatus,
+        Row::UpdateCheck,
+        Row::UpdateChannel,
+        Row::Header("GitHub"),
+        Row::GithubStatus,
+        Row::GithubEnabled,
+    ]);
     r
 }
 
@@ -143,6 +156,8 @@ pub fn is_option_row(st: &State, index: usize) -> bool {
                 | Row::Markers
                 | Row::Mouse
                 | Row::GithubEnabled
+                | Row::UpdateCheck
+                | Row::UpdateChannel
         )
     )
 }
@@ -252,6 +267,7 @@ fn activate(app: &mut App, row: Row) {
         Row::Remote(i) => fetch_remote(app, i),
         Row::AddRemote => add_remote(app),
         Row::GithubStatus => github_status(app),
+        Row::UpdateStatus => app.check_updates(true),
         other => adjust(app, &other, 1),
     }
 }
@@ -290,6 +306,8 @@ fn adjust(app: &mut App, row: &Row, dir: isize) {
         Row::Markers => s.side_by_side.markers = !s.side_by_side.markers,
         Row::Mouse => s.mouse = !s.mouse,
         Row::GithubEnabled => s.github = !s.github,
+        Row::UpdateCheck => s.update_check = !s.update_check,
+        Row::UpdateChannel => s.update_channel = s.update_channel.toggle(),
         Row::PaneSizes => s.splits.reset_all(),
         _ => return,
     }
@@ -490,6 +508,7 @@ fn draw_list(app: &mut App, f: &mut Frame, area: Rect) {
         identity: &app.settings_view.identity,
         remotes: &app.settings_view.remotes,
         gh: &app.gh.avail,
+        update: &app.update,
     };
     render_rows(
         f,
@@ -513,6 +532,7 @@ struct Ctx<'a> {
     identity: &'a Identity,
     remotes: &'a [Remote],
     gh: &'a Availability,
+    update: &'a UpdateState,
 }
 
 /// A row that is a plain on/off switch.
@@ -529,6 +549,43 @@ fn switch_row(name: &str, on: bool) -> Line<'static> {
             Span::styled("[ ] off", theme::muted())
         },
     ])
+}
+
+/// One choice of a row that offers a few: `(•) Stable`.
+fn radio(on: bool, text: &str) -> Span<'static> {
+    if on {
+        Span::styled(
+            format!("(•) {text}  "),
+            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(format!("( ) {text}  "), theme::muted())
+    }
+}
+
+/// What the "cGit version" row says, and in which colour.
+fn update_status(u: &UpdateState) -> (String, Color) {
+    let current = update::current_version_str();
+    if u.checking {
+        ("checking…".to_string(), theme::MUTED)
+    } else if let Some(r) = &u.available {
+        (
+            format!("{current} · ↑ {} available", r.version),
+            theme::WARN,
+        )
+    } else if u.error.is_some() && u.releases.is_empty() {
+        (
+            format!("{current} · could not check (Enter to retry)"),
+            theme::ERR,
+        )
+    } else if !u.releases.is_empty() {
+        (format!("{current} · ✓ up to date"), theme::OK)
+    } else {
+        (
+            format!("{current} · not checked yet (Enter to check)"),
+            theme::MUTED,
+        )
+    }
 }
 
 fn row_line(ctx: &Ctx, row: &Row, w: usize, remote_name_w: usize) -> Line<'static> {
@@ -680,6 +737,27 @@ fn row_line(ctx: &Ctx, row: &Row, w: usize, remote_name_w: usize) -> Line<'stati
             Line::from(vec![
                 Span::raw("   "),
                 label("GitHub CLI", 20),
+                Span::styled(
+                    truncate(&text, w.saturating_sub(26)),
+                    Style::new().fg(color),
+                ),
+            ])
+        }
+        Row::UpdateCheck => switch_row("Check for updates", s.update_check),
+        Row::UpdateChannel => Line::from(vec![
+            Span::raw("   "),
+            label("Update channel", 20),
+            radio(s.update_channel == Channel::Stable, Channel::Stable.label()),
+            radio(
+                s.update_channel == Channel::Prerelease,
+                Channel::Prerelease.label(),
+            ),
+        ]),
+        Row::UpdateStatus => {
+            let (text, color) = update_status(ctx.update);
+            Line::from(vec![
+                Span::raw("   "),
+                label("cGit version", 20),
                 Span::styled(
                     truncate(&text, w.saturating_sub(26)),
                     Style::new().fg(color),
@@ -1124,6 +1202,93 @@ fn draw_details(app: &App, f: &mut Frame, area: Rect) {
                 ]));
             }
         }
+        Row::UpdateStatus => {
+            let u = &app.update;
+            let channel = app.settings.update_channel;
+            lines.push(bold("Updates"));
+            lines.push(Line::raw(""));
+            lines.push(kv(
+                "Installed",
+                format!(
+                    "{}  ({})",
+                    update::current_version_str(),
+                    u.source.describe()
+                ),
+            ));
+            lines.push(kv("Channel", channel.label().to_string()));
+            lines.push(kv(
+                "Latest",
+                update::latest(&u.releases, channel)
+                    .map(|r| r.version.to_string())
+                    .unwrap_or_else(|| "unknown".to_string()),
+            ));
+            lines.push(kv(
+                "Checked",
+                u.checked_at
+                    .map(update::age)
+                    .unwrap_or_else(|| "never".to_string()),
+            ));
+            lines.push(Line::raw(""));
+            match &u.available {
+                Some(r) => {
+                    lines.push(Line::styled(
+                        format!("cGit {} is available.", r.version),
+                        Style::new().fg(theme::WARN).add_modifier(Modifier::BOLD),
+                    ));
+                    lines.push(Line::raw(format!("To get it: {}", u.source.advice())));
+                    lines.push(kv("Release", r.url()));
+                }
+                None if !u.releases.is_empty() => lines.push(Line::styled(
+                    "You are running the newest release of this channel.",
+                    Style::new().fg(theme::OK),
+                )),
+                None => {}
+            }
+            if let Some(e) = &u.error {
+                lines.push(Line::styled(
+                    format!("The last check failed: {e}"),
+                    Style::new().fg(theme::ERR),
+                ));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "cGit asks GitHub for the list of its releases at most once a day, in the background. Nothing about you or your repositories is sent. Set CGIT_NO_UPDATE_CHECK=1 to forbid it from outside; a check you ask for here always runs.",
+                theme::muted(),
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[("Enter", "check now")]));
+        }
+        Row::UpdateCheck => {
+            lines.push(bold("Check for updates"));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "Look for a newer cGit when it starts (at most once a day). A newer version shows up as a note in the status bar and as a marker in the header; nothing is downloaded or changed until you run `cGit --update`.",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "Off: cGit never contacts GitHub by itself. Checking from the row above still works.",
+                theme::muted(),
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[("Enter", "toggle")]));
+        }
+        Row::UpdateChannel => {
+            lines.push(bold("Update channel"));
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                "Stable: only the releases made when the version number changes.",
+            ));
+            lines.push(Line::raw(
+                "Pre-release: also the builds made for every other change on the main branch. Newer and less tested.",
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "`cGit --update --channel pre-release` picks a channel for one run.",
+                theme::muted(),
+            ));
+            lines.push(Line::raw(""));
+            lines.extend(keys(&[("Enter h l", "switch")]));
+        }
         Row::GithubEnabled => {
             lines.push(bold("GitHub integration"));
             lines.push(Line::raw(""));
@@ -1263,6 +1428,138 @@ mod tests {
             .position(|r| *r == wanted)
             .unwrap_or_else(|| panic!("row {wanted:?} not found"));
         app.settings_view.selected = i;
+    }
+
+    #[test]
+    fn the_update_switches_are_saved_in_the_settings_file() {
+        let r = TestRepo::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.conf");
+        let mut app = App::new_with(r.git.clone(), Settings::default(), Some(path.clone()));
+        app.set_tab(Tab::Settings);
+        let saved = || std::fs::read_to_string(&path).unwrap();
+
+        select(&mut app, Row::UpdateCheck);
+        key(&mut app, KeyCode::Enter);
+        assert!(!app.settings.update_check);
+        assert!(saved().contains("update_check = false"));
+        key(&mut app, KeyCode::Enter);
+        assert!(app.settings.update_check);
+        assert!(saved().contains("update_check = true"));
+
+        select(&mut app, Row::UpdateChannel);
+        key(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.settings.update_channel, Channel::Prerelease);
+        assert!(saved().contains("update_channel = pre-release"));
+        key(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.settings.update_channel, Channel::Stable);
+
+        // a single click is enough for a switch, as for the other options
+        let idx = |row: Row| {
+            rows(&app.settings_view)
+                .iter()
+                .position(|r| *r == row)
+                .unwrap()
+        };
+        assert!(is_option_row(&app.settings_view, idx(Row::UpdateCheck)));
+        assert!(is_option_row(&app.settings_view, idx(Row::UpdateChannel)));
+        assert!(!is_option_row(&app.settings_view, idx(Row::UpdateStatus)));
+    }
+
+    #[test]
+    fn the_update_group_comes_after_the_git_settings_and_before_github() {
+        let app = App::new(TestRepo::new().git.clone());
+        let r = rows(&app.settings_view);
+        let at = |row: Row| r.iter().position(|x| *x == row).unwrap();
+        assert!(at(Row::AddRemote) < at(Row::UpdateStatus));
+        assert!(at(Row::UpdateChannel) < at(Row::GithubStatus));
+        assert_eq!(r.last(), Some(&Row::GithubEnabled), "GitHub stays last");
+    }
+
+    #[test]
+    fn the_update_rows_say_where_things_stand() {
+        use crate::update::{CheckResult, Entry, InstallSource, releases_from_entries};
+        let repo = TestRepo::new();
+        let mut app = App::new(repo.git.clone());
+        app.update.source = InstallSource::Standalone;
+        app.set_tab(Tab::Settings);
+
+        select(&mut app, Row::UpdateStatus);
+        let screen = render(&mut app, 150, 60);
+        assert!(screen.contains("▾ Updates"), "{screen}");
+        assert!(screen.contains("not checked yet"), "{screen}");
+        assert!(
+            screen.contains("Check for updates") && screen.contains("[x] on"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("(•) Stable") && screen.contains("( ) Pre-release"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("Installed") && screen.contains("downloaded release"),
+            "{screen}"
+        );
+        assert!(screen.contains("asks GitHub for the list"), "{screen}");
+
+        let newer = releases_from_entries(&[Entry {
+            tag_name: "v99.0.0".to_string(),
+            prerelease: false,
+            draft: false,
+            published_at: Some("2090-01-01T00:00:00Z".to_string()),
+        }]);
+        app.on_update_check(
+            CheckResult {
+                releases: Ok(newer),
+                checked_at: Some(1),
+            },
+            true,
+        );
+        let screen = render(&mut app, 150, 60);
+        assert!(screen.contains("↑ 99.0.0 available"), "{screen}");
+        assert!(
+            screen.contains("To get it: run `cGit --update`"),
+            "{screen}"
+        );
+        assert!(screen.contains("/releases/tag/v99.0.0"), "{screen}");
+
+        for row in [Row::UpdateCheck, Row::UpdateChannel] {
+            select(&mut app, row);
+            let screen = render(&mut app, 150, 60);
+            assert!(screen.contains("▾ Updates"), "{screen}");
+        }
+        select(&mut app, Row::UpdateChannel);
+        assert!(render(&mut app, 150, 60).contains("Pre-release: also the builds"));
+
+        // pressing Enter on the status row without workers (tests) must not break anything
+        select(&mut app, Row::UpdateStatus);
+        key(&mut app, KeyCode::Enter);
+        assert!(!app.update.checking);
+    }
+
+    #[test]
+    fn a_failed_check_is_shown_on_the_status_row() {
+        use crate::update::CheckResult;
+        let repo = TestRepo::new();
+        let mut app = App::new(repo.git.clone());
+        app.set_tab(Tab::Settings);
+        app.on_update_check(
+            CheckResult {
+                releases: Err("no route to host".to_string()),
+                checked_at: None,
+            },
+            false,
+        );
+        select(&mut app, Row::UpdateStatus);
+        let screen = render(&mut app, 150, 60);
+        assert!(
+            screen.contains("could not check (Enter to retry)"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("The last check failed: no route to host"),
+            "{screen}"
+        );
     }
 
     #[test]
@@ -1999,6 +2296,7 @@ mod tests {
             identity: &app.settings_view.identity,
             remotes: &app.settings_view.remotes,
             gh: &app.gh.avail,
+            update: &app.update,
         }
     }
 

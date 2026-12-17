@@ -2,16 +2,60 @@
 name = "cGit"
 version = "0.0.5"
 edition = "2024"
+rust-version = "1.88"
 description = "A terminal Git client in the spirit of GitHub Desktop and Sourcetree, built with Ratatui"
+repository = "https://github.com/arklnd/cGit"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+keywords = ["git", "tui", "terminal", "ratatui", "diff"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [".github/"]
+
+[features]
+# Check GitHub for new releases and replace the executable on `cGit --update`. Switch it off
+# (`--no-default-features`) for a build that never touches the network on its own, e.g. one made
+# for a system package manager that does the updating.
+default = ["self-update"]
+self-update = [
+    "dep:ureq",
+    "dep:rustls",
+    "dep:sha2",
+    "dep:flate2",
+    "dep:tar",
+    "dep:zip",
+    "dep:self-replace",
+]
 
 [dependencies]
 anyhow = "1.0.105"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+semver = "1.0.28"
 ratatui = "0.30.2"
 syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy"] }
 two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
 unicode-width = "0.2.3"
+# TLS is rustls with the `ring` provider and bundled root certificates: no OpenSSL, and nothing
+# beyond a C compiler to build (ureq's default provider, aws-lc, also wants NASM on Windows).
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+sha2 = { version = "0.11.3", optional = true }
+flate2 = { version = "1.1.11", optional = true }
+tar = { version = "0.4.47", default-features = false, optional = true }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+self-replace = { version = "1.5.1", optional = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# What `cargo binstall cGit` downloads: the archives the release workflow attaches to every
+# release (cGit-v<version>-<target>.tar.gz, or .zip on Windows).
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"

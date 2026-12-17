@@ -12,12 +12,12 @@ use super::pulls::strip_html_comments;
 use super::text::{self, TLine, TextView};
 use super::{
     DEBOUNCE, Listing, REFRESH_AFTER, clip, copy_to_clipboard, draw_listing, labels_text,
-    list_title, nav, request, scroll_keys,
+    list_title, nav, next_page, request, scroll_keys,
 };
 use crate::action::{Action, GhCmd};
 use crate::app::App;
 use crate::cache::Lru;
-use crate::gh::query::{IssueQuery, IssueScope, IssueState};
+use crate::gh::query::{IssueQuery, IssueScope, IssueState, Paged};
 use crate::gh::{Issue, IssueDetail, ago};
 use crate::hits::Pane;
 use crate::jobs::GhData;
@@ -71,6 +71,8 @@ fn ensure_list(app: &mut App) {
         }
         return;
     }
+    let st = &mut app.github.issues;
+    next_page(&mut st.query, &st.list);
     let q = app.github.issues.query.clone();
     let key = q.key();
     if app.github.issues.list.stale(&key, REFRESH_AFTER) {
@@ -254,6 +256,7 @@ fn rebuild_text(st: &mut State, issue: &Issue, top: bool) {
 fn apply_query(app: &mut App, change: impl FnOnce(&mut IssueQuery)) {
     let st = &mut app.github.issues;
     change(&mut st.query);
+    st.query.more = 0;
     st.list.expire();
     st.list.selected = 0;
     st.shown = None;
@@ -584,7 +587,14 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if !q.search.is_empty() {
         name.push_str(&format!(" · “{}”", q.search));
     }
-    let title_line = list_title(&name, &app.github.issues.list, loading, focused, app.frame);
+    let title_line = list_title(
+        &name,
+        &app.github.issues.list,
+        loading,
+        focused,
+        app.frame,
+        app.github.issues.query.limit(),
+    );
     let empty = if repo_has_no_issues(app) {
         "Issues are switched off for this repository."
     } else if q.state == IssueState::Open {

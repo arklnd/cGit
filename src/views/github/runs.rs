@@ -11,13 +11,13 @@ use ratatui::text::{Line, Span};
 use super::text::{self, TLine, TextView};
 use super::{
     ACTIVE_REFRESH, DEBOUNCE, Listing, REFRESH_AFTER, bucket_style, clip, copy_to_clipboard,
-    draw_listing, list_title, nav, request, scroll_keys,
+    draw_listing, list_title, nav, next_page, request, scroll_keys,
 };
 use crate::action::{Action, GhCmd};
 use crate::app::App;
 use crate::cache::Lru;
 use crate::gh::model::status_bucket;
-use crate::gh::query::{RunQuery, RunScope, RunStatus};
+use crate::gh::query::{Paged, RunQuery, RunScope, RunStatus};
 use crate::gh::{Bucket, Run, RunDetail, Workflow, ago};
 use crate::hits::Pane;
 use crate::jobs::GhData;
@@ -92,6 +92,8 @@ fn ensure_list(app: &mut App) {
     if app.github.runs.query.branch != branch {
         app.github.runs.query.branch = branch;
     }
+    let st = &mut app.github.runs;
+    next_page(&mut st.query, &st.list);
     let q = app.github.runs.query.clone();
     let key = q.key();
     let ttl = list_ttl(&app.github.runs);
@@ -424,6 +426,7 @@ fn split_log_line(line: &str) -> (Option<(&str, &str)>, &str) {
 fn apply_query(app: &mut App, change: impl FnOnce(&mut RunQuery)) {
     let st = &mut app.github.runs;
     change(&mut st.query);
+    st.query.more = 0;
     st.list.expire();
     st.list.selected = 0;
     st.shown = None;
@@ -584,7 +587,14 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if q.status != RunStatus::Any {
         name.push_str(&format!(" · {}", q.status.label()));
     }
-    let title_line = list_title(&name, &app.github.runs.list, loading, focused, app.frame);
+    let title_line = list_title(
+        &name,
+        &app.github.runs.list,
+        loading,
+        focused,
+        app.frame,
+        app.github.runs.query.limit(),
+    );
     draw_listing(
         f,
         &mut app.hits,

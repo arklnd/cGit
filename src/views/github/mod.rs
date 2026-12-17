@@ -25,6 +25,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{ListItem, Paragraph, Wrap};
 
 use crate::app::App;
+use crate::gh::query::{Paged, PrQuery};
 use crate::gh::{Availability, Bucket, Gh, RepoInfo};
 use crate::hits::{Hit, Hits, Pane};
 use crate::jobs::{GhData, GhError, GhJob, JobResult};
@@ -238,11 +239,21 @@ pub fn repo_info(app: &App) -> Option<RepoInfo> {
 /// Number of open pull requests, once the default list is loaded (for the tab bar).
 pub fn open_prs(app: &App) -> usize {
     let st = &app.github.pulls;
-    if st.query == Default::default() && st.list.loaded.is_some() {
+    let first_page = PrQuery {
+        more: 0,
+        ..st.query.clone()
+    };
+    if first_page == Default::default() && st.list.loaded.is_some() {
         st.list.items.len()
     } else {
         0
     }
+}
+
+/// Is the count of open pull requests only a lower bound (the list was cut at its page size)?
+pub fn open_prs_capped(app: &App) -> bool {
+    let st = &app.github.pulls;
+    open_prs(app) > 0 && st.list.items.len() >= st.query.limit()
 }
 
 pub fn set_section(app: &mut App, section: Section) {
@@ -531,11 +542,11 @@ fn draw_chips(app: &mut App, f: &mut Frame, area: Rect) {
     let st = &app.github;
     let counts = [
         match st.pulls.list.loaded {
-            Some(_) => count_label(st.pulls.list.items.len()),
+            Some(_) => count_label(st.pulls.list.items.len(), st.pulls.query.limit()),
             None => String::new(),
         },
         match st.issues.list.loaded {
-            Some(_) => count_label(st.issues.list.items.len()),
+            Some(_) => count_label(st.issues.list.items.len(), st.issues.query.limit()),
             None => String::new(),
         },
         if st.runs.list.items.iter().any(|r| r.is_active()) {
@@ -581,12 +592,29 @@ fn draw_chips(app: &mut App, f: &mut Frame, area: Rect) {
     }
 }
 
-fn count_label(n: usize) -> String {
-    if n >= crate::gh::query::PAGE {
+fn count_label(n: usize, limit: usize) -> String {
+    if n >= limit {
         format!(" ({n}+)")
     } else {
         format!(" ({n})")
     }
+}
+
+/// The user has reached the end of a list that came back full, so there may be more: ask for
+/// the next page. True when the query grew (the list is then stale and gets fetched).
+pub fn next_page<Q: Paged, T>(query: &mut Q, listing: &Listing<T>) -> bool {
+    let arrived = listing
+        .loaded
+        .as_ref()
+        .is_some_and(|(k, _)| *k == query.key());
+    let scroll = &listing.scroll;
+    let at_end = listing.selected + 1 >= listing.items.len()
+        || (scroll.total > 0 && scroll.offset >= scroll.max_offset());
+    arrived
+        && listing.error.is_none()
+        && listing.items.len() >= query.limit()
+        && at_end
+        && query.grow()
 }
 
 /// A bordered list with the loading, error and empty states every section shares.
@@ -655,8 +683,9 @@ pub fn list_title<T>(
     loading: bool,
     focused: bool,
     frame: u64,
+    limit: usize,
 ) -> Line<'static> {
-    let mut text = format!("{name} ({})", count_text(listing.items.len()));
+    let mut text = format!("{name} ({})", count_text(listing.items.len(), limit));
     if loading {
         text.push(' ');
         text.push_str(spinner_frame(frame));
@@ -667,8 +696,8 @@ pub fn list_title<T>(
     crate::views::title(text, focused)
 }
 
-fn count_text(n: usize) -> String {
-    if n >= crate::gh::query::PAGE {
+fn count_text(n: usize, limit: usize) -> String {
+    if n >= limit {
         format!("{n}+")
     } else {
         n.to_string()

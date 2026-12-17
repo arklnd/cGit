@@ -249,7 +249,12 @@ fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
             Tab::History | Tab::Settings => 0,
         };
         let suffix = if count > 0 {
-            format!(" ({count})")
+            let plus = if *tab == Tab::Github && views::github::open_prs_capped(app) {
+                "+"
+            } else {
+                ""
+            };
+            format!(" ({count}{plus})")
         } else {
             String::new()
         };

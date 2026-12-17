@@ -12,13 +12,13 @@ use ratatui::text::{Line, Span};
 use super::text::{self, TLine, TextView};
 use super::{
     DEBOUNCE, Listing, REFRESH_AFTER, clip, copy_to_clipboard, draw_listing, labels_text,
-    list_title, nav, repo_info, request, scroll_keys,
+    list_title, nav, next_page, repo_info, request, scroll_keys,
 };
 use crate::action::{Action, GhCmd, GitCmd, Step};
 use crate::app::App;
 use crate::cache::Lru;
 use crate::diffview::{self, DiffSlot, DiffView};
-use crate::gh::query::{PrQuery, PrScope, PrState};
+use crate::gh::query::{Paged, PrQuery, PrScope, PrState};
 use crate::gh::{Bucket, CheckCounts, Pr, PrFull, ago};
 use crate::hits::Pane;
 use crate::jobs::GhData;
@@ -75,6 +75,8 @@ fn current(app: &App) -> Option<Pr> {
 // ----------------------------------------------------------------------- loading
 
 fn ensure_list(app: &mut App) {
+    let st = &mut app.github.pulls;
+    next_page(&mut st.query, &st.list);
     let q = app.github.pulls.query.clone();
     let key = q.key();
     if app.github.pulls.list.stale(&key, REFRESH_AFTER) {
@@ -534,6 +536,7 @@ fn diff_key(app: &mut App, key: KeyEvent) -> bool {
 fn apply_query(app: &mut App, change: impl FnOnce(&mut PrQuery)) {
     let st = &mut app.github.pulls;
     change(&mut st.query);
+    st.query.more = 0;
     st.list.expire();
     st.list.selected = 0;
     st.shown = None;
@@ -1147,7 +1150,14 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if !q.search.is_empty() {
         name.push_str(&format!(" · “{}”", q.search));
     }
-    let title_line = list_title(&name, &app.github.pulls.list, loading, focused, app.frame);
+    let title_line = list_title(
+        &name,
+        &app.github.pulls.list,
+        loading,
+        focused,
+        app.frame,
+        app.github.pulls.query.limit(),
+    );
     let empty = match app.github.pulls.query.state {
         PrState::Open => "No open pull requests. Press n to open one, s for other states.",
         _ => "Nothing matches. Press s or a to change the filter.",

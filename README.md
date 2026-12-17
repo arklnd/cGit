@@ -134,6 +134,10 @@ Global: `1`-`7` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` 
 | **Issues** | `n` new · `C` comment · `x` close / reopen · `B` branch for the issue · `e` edit |
 | **Actions** | `v` log · `R` re-run · `F` re-run failed jobs · `X` cancel · `W` start a workflow on this branch |
 
+Lists load 100 entries at a time: a title like `Workflow runs (100+)` means there may be more, and
+moving to the end of the list (or scrolling there) loads the next 100, up to 1000. Narrow it with
+`s` `a` `/` beyond that. A page that fails to load leaves what you have in place; `r` tries again.
+
 Text you write (comments, descriptions) opens in a multi-line box: `Enter` is a new line, `Ctrl+S`
 or `Alt+Enter` sends it.
 

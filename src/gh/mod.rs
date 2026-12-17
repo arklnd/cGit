@@ -637,6 +637,14 @@ mod tests {
         }
         let runs = gh.run_list(&RunQuery::default()).unwrap();
         println!("{} runs", runs.len());
+        let two_pages = gh
+            .run_list(&RunQuery {
+                more: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        println!("{} runs with a second page", two_pages.len());
+        assert!(two_pages.len() >= runs.len());
         if let Some(r) = runs.first() {
             let d = gh.run_detail(r.database_id).unwrap();
             let log = gh.run_log(r.database_id).unwrap();

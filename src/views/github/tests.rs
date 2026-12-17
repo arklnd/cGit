@@ -892,6 +892,152 @@ fn runs_show_jobs_logs_and_can_be_rerun_and_cancelled() {
     assert!(fx.fake.called("run cancel 56"));
 }
 
+fn many_runs(n: usize) -> String {
+    let runs: Vec<String> = (1..=n)
+        .rev()
+        .map(|i| {
+            format!(
+                r#"{{"conclusion":"success","createdAt":"2026-12-16T10:43:22Z","databaseId":{i},"displayTitle":"run {i}","event":"push","headBranch":"main","status":"completed","url":"https://github.com/o/r/actions/runs/{i}","workflowName":"CI"}}"#
+            )
+        })
+        .collect();
+    format!("[{}]", runs.join(","))
+}
+
+#[test]
+fn reaching_the_end_of_a_full_list_loads_the_next_page() {
+    let mut fx = setup();
+    fx.fake.reply("run list", &many_runs(100), 0);
+    open_github(&mut fx.app);
+    press(&mut fx.app, '.');
+    press(&mut fx.app, '.');
+    assert_eq!(fx.app.github.runs.list.items.len(), 100);
+    assert!(fx.fake.called("run list --json"), "{:?}", fx.fake.calls());
+    assert!(fx.fake.called("--limit 100"));
+    assert!(
+        !fx.fake.called("--limit 200"),
+        "the second page waits until it is needed"
+    );
+    assert!(screen(&mut fx.app, 140, 20).contains("(100+)"));
+
+    // moving around in the middle of the list does not ask for more
+    press(&mut fx.app, 'j');
+    assert!(!fx.fake.called("--limit 200"));
+
+    // the end: 130 runs exist, so the next page comes back short and that is all there is
+    fx.fake.reply("run list", &many_runs(130), 0);
+    press(&mut fx.app, 'G');
+    assert!(fx.fake.called("--limit 200"), "{:?}", fx.fake.calls());
+    assert_eq!(fx.app.github.runs.list.items.len(), 130);
+    let s = screen(&mut fx.app, 140, 20);
+    assert!(s.contains("(130)"), "the count no longer says 100+:\n{s}");
+
+    // no more pages: the end of the list is the end
+    let asked = fx
+        .fake
+        .calls()
+        .iter()
+        .filter(|c| c.starts_with("run list"))
+        .count();
+    press(&mut fx.app, 'G');
+    press(&mut fx.app, 'j');
+    let now = fx
+        .fake
+        .calls()
+        .iter()
+        .filter(|c| c.starts_with("run list"))
+        .count();
+    assert_eq!(asked, now, "a short page means there is nothing more");
+    // the selection was kept on the same entry while the list grew
+    assert_eq!(fx.app.github.runs.list.selected, 129);
+}
+
+#[test]
+fn a_failing_next_page_keeps_the_list_and_does_not_retry_in_a_loop() {
+    let mut fx = setup();
+    fx.fake.reply("run list", &many_runs(100), 0);
+    open_github(&mut fx.app);
+    press(&mut fx.app, '.');
+    press(&mut fx.app, '.');
+    fx.fake.reply("run list", "HTTP 504: Gateway Timeout\n", 1);
+    press(&mut fx.app, 'G');
+    let lists = |fx: &Fx| {
+        fx.fake
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("run list"))
+            .count()
+    };
+    let asked = lists(&fx);
+    assert_eq!(
+        fx.app.github.runs.list.items.len(),
+        100,
+        "what we had stays"
+    );
+    let s = screen(&mut fx.app, 140, 20);
+    assert!(s.contains("refresh failed"), "{s}");
+    for _ in 0..5 {
+        fx.app.tick();
+        press(&mut fx.app, 'j');
+        press(&mut fx.app, 'G');
+    }
+    assert_eq!(lists(&fx), asked, "no hammering of a failing GitHub");
+
+    // r tries again, and the next page arrives
+    fx.fake.reply("run list", &many_runs(120), 0);
+    press(&mut fx.app, 'r');
+    assert_eq!(fx.app.github.runs.list.items.len(), 120);
+}
+
+#[test]
+fn changing_the_filter_starts_again_from_the_first_page() {
+    let mut fx = setup();
+    fx.fake.reply("run list", &many_runs(100), 0);
+    open_github(&mut fx.app);
+    press(&mut fx.app, '.');
+    press(&mut fx.app, '.');
+    fx.fake.reply("run list", &many_runs(150), 0);
+    press(&mut fx.app, 'G');
+    assert_eq!(fx.app.github.runs.query.more, 1);
+    press(&mut fx.app, 's');
+    assert_eq!(fx.app.github.runs.query.more, 0);
+    let last_list = fx
+        .fake
+        .calls()
+        .into_iter()
+        .rfind(|c| c.starts_with("run list"))
+        .unwrap();
+    assert!(last_list.contains("--limit 100"), "{last_list}");
+}
+
+#[test]
+fn pull_requests_and_issues_page_too() {
+    let mut fx = setup();
+    let prs: Vec<String> = (1..=100)
+        .rev()
+        .map(|i| {
+            format!(
+                r#"{{"number":{i},"title":"pr {i}","state":"OPEN","isDraft":false,"author":{{"login":"a"}},"headRefName":"b{i}","baseRefName":"main","updatedAt":"2026-12-16T10:00:00Z","reviewDecision":"","labels":[],"statusCheckRollup":[],"url":"u","mergeable":"MERGEABLE"}}"#
+            )
+        })
+        .collect();
+    fx.fake.reply("pr list", &format!("[{}]", prs.join(",")), 0);
+    open_github(&mut fx.app);
+    assert_eq!(fx.app.github.pulls.list.items.len(), 100);
+    let s = screen(&mut fx.app, 140, 20);
+    assert!(
+        s.contains("7 GitHub (100+)"),
+        "the tab says there may be more:\n{s}"
+    );
+    assert!(s.contains("Pull requests (100+)"));
+    press(&mut fx.app, 'G');
+    assert!(fx.fake.called("pr list --json"), "{:?}", fx.fake.calls());
+    assert!(fx.fake.called("--limit 200"), "{:?}", fx.fake.calls());
+    // the same hundred came back (the canned answer): that is a full page again, no loop
+    assert_eq!(fx.app.github.pulls.query.more, 1);
+    assert_eq!(fx.app.github.pulls.list.items.len(), 100);
+}
+
 #[test]
 fn a_long_log_opens_at_its_end() {
     let mut fx = setup();

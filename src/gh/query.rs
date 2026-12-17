@@ -4,8 +4,45 @@ use anyhow::Result;
 
 use super::{Check, Gh, Issue, IssueDetail, Pr, PrDetail, PrFull, Run, RunDetail, Workflow};
 
-/// Lists are fetched one page at a time; more than this shows as "100+".
+/// Lists are fetched a page at a time; reaching the end of a full list asks for the next page.
 pub const PAGE: usize = 100;
+/// The most pages one list grows to: `gh` fetches the whole list again for every step, and a
+/// list longer than this is better searched than scrolled.
+pub const MAX_PAGES: usize = 10;
+
+/// A list query that can ask for more of the same list.
+pub trait Paged {
+    fn key(&self) -> String;
+    /// How many entries are asked for.
+    fn limit(&self) -> usize;
+    /// Ask for one more page. False when there is no more to ask for.
+    fn grow(&mut self) -> bool;
+}
+
+fn pages_limit(more: usize) -> usize {
+    PAGE * (1 + more.min(MAX_PAGES - 1))
+}
+
+macro_rules! paged {
+    ($t:ty) => {
+        impl Paged for $t {
+            fn key(&self) -> String {
+                <$t>::key(self)
+            }
+            fn limit(&self) -> usize {
+                pages_limit(self.more)
+            }
+            fn grow(&mut self) -> bool {
+                if self.more + 1 < MAX_PAGES {
+                    self.more += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    };
+}
 /// Logs and diffs are cut here so a huge one cannot stall the screen.
 pub const MAX_LINES: usize = 40_000;
 
@@ -75,7 +112,11 @@ pub struct PrQuery {
     pub state: PrState,
     pub scope: PrScope,
     pub search: String,
+    /// Pages fetched beyond the first.
+    pub more: usize,
 }
+
+paged!(PrQuery);
 
 const PR_FIELDS: &str = "number,title,state,isDraft,author,headRefName,baseRefName,updatedAt,reviewDecision,statusCheckRollup,labels,url,mergeable";
 const PR_DETAIL_FIELDS: &str = "body,comments,reviews,files,additions,deletions,changedFiles,mergeStateStatus,headRefOid,reviewRequests";
@@ -83,16 +124,17 @@ const PR_DETAIL_FIELDS: &str = "body,comments,reviews,files,additions,deletions,
 impl PrQuery {
     pub fn key(&self) -> String {
         format!(
-            "pulls:{}:{}:{}",
+            "pulls:{}:{}:{}:{}",
             self.state.flag(),
             self.scope.label(),
+            self.limit(),
             self.search
         )
     }
 
     pub fn args(&self) -> Vec<String> {
         let mut a = s(&["pr", "list", "--json", PR_FIELDS, "--limit"]);
-        a.push(PAGE.to_string());
+        a.push(self.limit().to_string());
         a.extend(s(&["--state", self.state.flag()]));
         let mut search = Vec::new();
         match self.scope {
@@ -204,23 +246,28 @@ pub struct IssueQuery {
     pub state: IssueState,
     pub scope: IssueScope,
     pub search: String,
+    /// Pages fetched beyond the first.
+    pub more: usize,
 }
+
+paged!(IssueQuery);
 
 const ISSUE_FIELDS: &str = "number,title,state,author,assignees,labels,updatedAt,url";
 
 impl IssueQuery {
     pub fn key(&self) -> String {
         format!(
-            "issues:{}:{}:{}",
+            "issues:{}:{}:{}:{}",
             self.state.flag(),
             self.scope.label(),
+            self.limit(),
             self.search
         )
     }
 
     pub fn args(&self) -> Vec<String> {
         let mut a = s(&["issue", "list", "--json", ISSUE_FIELDS, "--limit"]);
-        a.push(PAGE.to_string());
+        a.push(self.limit().to_string());
         a.extend(s(&["--state", self.state.flag()]));
         match self.scope {
             IssueScope::Everyone => {}
@@ -324,7 +371,11 @@ pub struct RunQuery {
     pub status: RunStatus,
     /// The checked-out branch, used by `RunScope::Branch`.
     pub branch: String,
+    /// Pages fetched beyond the first.
+    pub more: usize,
 }
+
+paged!(RunQuery);
 
 const RUN_FIELDS: &str =
     "databaseId,displayTitle,status,conclusion,workflowName,headBranch,event,createdAt,url,attempt";
@@ -337,14 +388,16 @@ impl RunQuery {
             ""
         };
         format!(
-            "runs:{}:{}:{branch}",
+            "runs:{}:{}:{}:{branch}",
             self.scope.label(),
-            self.status.label()
+            self.status.label(),
+            self.limit()
         )
     }
 
     pub fn args(&self) -> Vec<String> {
-        let mut a = s(&["run", "list", "--json", RUN_FIELDS, "--limit", "50"]);
+        let mut a = s(&["run", "list", "--json", RUN_FIELDS, "--limit"]);
+        a.push(self.limit().to_string());
         match self.scope {
             RunScope::Everyone => {}
             RunScope::Branch if !self.branch.is_empty() => {
@@ -424,6 +477,7 @@ mod tests {
             state: PrState::Merged,
             scope: PrScope::ReviewRequested,
             search: "fix bug".into(),
+            ..Default::default()
         };
         let a = q.args();
         assert!(a.windows(2).any(|w| w == ["--state", "merged"]));
@@ -444,7 +498,7 @@ mod tests {
         let q = IssueQuery {
             scope: IssueScope::Assigned,
             state: IssueState::Closed,
-            search: String::new(),
+            ..Default::default()
         };
         let a = q.args();
         assert!(a.windows(2).any(|w| w == ["--assignee", "@me"]));
@@ -454,11 +508,35 @@ mod tests {
             scope: RunScope::Branch,
             status: RunStatus::Failed,
             branch: "feat/x".into(),
+            ..Default::default()
         };
         let a = q.args();
         assert!(a.windows(2).any(|w| w == ["--branch", "feat/x"]));
         assert!(a.windows(2).any(|w| w == ["--status", "failure"]));
         assert!(q.key().contains("feat/x"));
+    }
+
+    #[test]
+    fn lists_grow_a_page_at_a_time_up_to_a_limit() {
+        fn limit_arg(a: &[String]) -> usize {
+            let i = a.iter().position(|x| x == "--limit").unwrap();
+            a[i + 1].parse().unwrap()
+        }
+        let mut q = RunQuery::default();
+        assert_eq!(limit_arg(&q.args()), PAGE);
+        let first = q.key();
+        assert!(q.grow());
+        assert_eq!(limit_arg(&q.args()), 2 * PAGE);
+        assert_ne!(q.key(), first, "a longer list is another answer");
+        while q.grow() {}
+        assert_eq!(limit_arg(&q.args()), MAX_PAGES * PAGE);
+        assert!(!q.grow(), "there is a ceiling");
+
+        let mut p = PrQuery::default();
+        let mut i = IssueQuery::default();
+        assert!(p.grow() && i.grow());
+        assert_eq!(limit_arg(&p.args()), 2 * PAGE);
+        assert_eq!(limit_arg(&i.args()), 2 * PAGE);
     }
 
     #[test]

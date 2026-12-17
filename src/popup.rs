@@ -616,6 +616,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             ("j k  Enter", "move / focus the right pane (Esc goes back)"),
             ("s  a  /", "state / scope filter, search"),
+            (
+                "end of list",
+                "loads the next 100 when the title says (100+)",
+            ),
             ("Pull requests", ""),
             (
                 "c  n",

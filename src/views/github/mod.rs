@@ -84,6 +84,8 @@ pub struct State {
     pub pulls: pulls::State,
     pub issues: issues::State,
     pub runs: runs::State,
+    /// A refresh the user asked for is on its way; say when it is done.
+    pub refreshing: bool,
 }
 
 /// A list fetched from GitHub, with its selection and when it was fetched.
@@ -111,6 +113,11 @@ impl<T> Default for Listing<T> {
 impl<T> Listing<T> {
     pub fn current(&self) -> Option<&T> {
         self.items.get(self.selected)
+    }
+
+    /// Has anything been fetched yet? (A list that is being fetched again still counts.)
+    pub fn known(&self) -> bool {
+        self.loaded.is_some() || !self.items.is_empty()
     }
 
     /// Does the list have to be fetched (again) for `key`?
@@ -187,6 +194,11 @@ pub fn on_job(app: &mut App, job: GhJob) {
     if job.generation != app.github.generation {
         return; // asked before a refresh: the answer is out of date
     }
+    apply(app, job);
+    finish_refresh(app);
+}
+
+fn apply(app: &mut App, job: GhJob) {
     let key = job.key;
     match job.data {
         Err(e) if e.auth => {
@@ -207,6 +219,47 @@ pub fn on_job(app: &mut App, job: GhJob) {
         Ok(GhData::RunDetail(d)) => runs::on_detail(app, &key, *d),
         Ok(GhData::RunLog(t)) => runs::on_log(app, &key, t),
         Ok(GhData::Workflows(w)) => runs::on_workflows(app, w),
+    }
+}
+
+/// Ctrl+R / F5: ask GitHub again for the pull requests, the issues and the runs (not just the
+/// section on screen) and for what is open in it. Git is left alone.
+pub fn refresh(app: &mut App) {
+    if !app.github_ready() {
+        return;
+    }
+    invalidate(app);
+    pulls::ensure_list(app);
+    issues::ensure_list(app);
+    runs::ensure_list(app);
+    sync(app);
+    app.github.refreshing = true;
+    if busy(app) {
+        app.flash_info("Refreshing GitHub…");
+    } else {
+        finish_refresh(app);
+    }
+}
+
+/// Once the last request of a refresh is answered, say how it went.
+fn finish_refresh(app: &mut App) {
+    if !app.github.refreshing || busy(app) {
+        return;
+    }
+    app.github.refreshing = false;
+    let st = &app.github;
+    let error = [
+        &st.pulls.list.error,
+        &st.issues.list.error,
+        &st.runs.list.error,
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .cloned();
+    match error {
+        Some(e) => app.flash_err(format!("Could not refresh GitHub: {e}")),
+        None => app.flash_ok("GitHub is up to date"),
     }
 }
 
@@ -243,7 +296,7 @@ pub fn open_prs(app: &App) -> usize {
         more: 0,
         ..st.query.clone()
     };
-    if first_page == Default::default() && st.list.loaded.is_some() {
+    if first_page == Default::default() && st.list.known() {
         st.list.items.len()
     } else {
         0
@@ -295,7 +348,12 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> bool {
     if !app.github_ready() {
         return false;
     }
-    if !key.modifiers.contains(KeyModifiers::CONTROL) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if (ctrl && key.code == KeyCode::Char('r')) || key.code == KeyCode::F(5) {
+        refresh(app);
+        return true;
+    }
+    if !ctrl {
         match key.code {
             KeyCode::Char(',') => {
                 step_section(app, -1);
@@ -541,13 +599,15 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
 fn draw_chips(app: &mut App, f: &mut Frame, area: Rect) {
     let st = &app.github;
     let counts = [
-        match st.pulls.list.loaded {
-            Some(_) => count_label(st.pulls.list.items.len(), st.pulls.query.limit()),
-            None => String::new(),
+        if st.pulls.list.known() {
+            count_label(st.pulls.list.items.len(), st.pulls.query.limit())
+        } else {
+            String::new()
         },
-        match st.issues.list.loaded {
-            Some(_) => count_label(st.issues.list.items.len(), st.issues.query.limit()),
-            None => String::new(),
+        if st.issues.list.known() {
+            count_label(st.issues.list.items.len(), st.issues.query.limit())
+        } else {
+            String::new()
         },
         if st.runs.list.items.iter().any(|r| r.is_active()) {
             " ●".to_string()

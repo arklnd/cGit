@@ -620,6 +620,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "end of list",
                 "loads the next 100 when the title says (100+)",
             ),
+            (
+                "Ctrl+R  F5",
+                "refresh pull requests, issues and actions (r also refreshes git)",
+            ),
             ("Pull requests", ""),
             (
                 "c  n",

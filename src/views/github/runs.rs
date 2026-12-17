@@ -86,7 +86,7 @@ fn list_ttl(st: &State) -> std::time::Duration {
     }
 }
 
-fn ensure_list(app: &mut App) {
+pub(super) fn ensure_list(app: &mut App) {
     // "this branch" follows the branch that is checked out
     let branch = app.status.branch.head.clone().unwrap_or_default();
     if app.github.runs.query.branch != branch {

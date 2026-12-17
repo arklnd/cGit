@@ -405,6 +405,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 },
             };
             h.insert(0, (",/.", "section"));
+            h.insert(1, ("Ctrl+R", "refresh"));
             h
         }
         Tab::Settings => vec![

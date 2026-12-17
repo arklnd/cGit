@@ -59,7 +59,7 @@ fn current(app: &App) -> Option<Issue> {
     app.github.issues.list.current().cloned()
 }
 
-fn ensure_list(app: &mut App) {
+pub(super) fn ensure_list(app: &mut App) {
     // a repository can have issues switched off
     if repo_has_no_issues(app) {
         let key = app.github.issues.query.key();

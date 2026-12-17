@@ -746,6 +746,134 @@ fn answers_asked_before_a_refresh_are_dropped() {
     );
 }
 
+fn count_calls(fx: &Fx, prefix: &str) -> usize {
+    fx.fake
+        .calls()
+        .iter()
+        .filter(|c| c.starts_with(prefix))
+        .count()
+}
+
+fn ctrl_r(app: &mut App) {
+    app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+}
+
+#[test]
+fn ctrl_r_refreshes_pull_requests_issues_and_actions_together() {
+    let mut fx = setup();
+    open_github(&mut fx.app);
+    // only the pull requests have been looked at so far
+    assert_eq!(count_calls(&fx, "issue list"), 0);
+    assert_eq!(count_calls(&fx, "run list"), 0);
+    let prs = count_calls(&fx, "pr list");
+
+    ctrl_r(&mut fx.app);
+    assert_eq!(count_calls(&fx, "pr list"), prs + 1);
+    assert_eq!(count_calls(&fx, "issue list"), 1, "the other sections too");
+    assert_eq!(count_calls(&fx, "run list"), 1);
+    assert_eq!(flash(&fx.app), "GitHub is up to date");
+
+    // what changed on GitHub shows up, in every section
+    let changed = ISSUES.replace("Crash when saving", "Crash when closing");
+    fx.fake.reply("issue list", &changed, 0);
+    ctrl_r(&mut fx.app);
+    press(&mut fx.app, '.');
+    assert!(screen(&mut fx.app, 150, 30).contains("Crash when closing"));
+    // and the counts of the sections that are not on screen are there too
+    let s = screen(&mut fx.app, 150, 30);
+    assert!(
+        s.contains("Pull requests (2)") && s.contains("Issues (1)"),
+        "{s}"
+    );
+}
+
+#[test]
+fn f5_does_the_same_and_leaves_git_alone() {
+    let mut fx = setup();
+    open_github(&mut fx.app);
+    // a change in the work tree that git has not been asked about
+    std::fs::write(fx.repo.dir.path().join("new.txt"), "x").unwrap();
+    let before = count_calls(&fx, "pr list");
+    key(&mut fx.app, KeyCode::F(5));
+    assert_eq!(count_calls(&fx, "pr list"), before + 1);
+    assert_eq!(count_calls(&fx, "issue list"), 1);
+    assert_eq!(flash(&fx.app), "GitHub is up to date");
+    assert_ne!(flash(&fx.app), "Refreshed", "that is what `r` says");
+    assert!(
+        !fx.app.status.entries.iter().any(|e| e.path == "new.txt"),
+        "git was not asked again"
+    );
+
+    // `r`, the global key, does refresh git as well
+    press(&mut fx.app, 'r');
+    assert!(fx.app.status.entries.iter().any(|e| e.path == "new.txt"));
+}
+
+#[test]
+fn the_selected_pull_request_is_loaded_again_too() {
+    let mut fx = setup();
+    open_github(&mut fx.app);
+    assert_eq!(count_calls(&fx, "pr view 7"), 1);
+    let more = PR_DETAIL.replace("Looks good to me", "Now with a new comment");
+    fx.fake.reply("pr view", &more, 0);
+    ctrl_r(&mut fx.app);
+    assert_eq!(count_calls(&fx, "pr view 7"), 2);
+    assert!(screen(&mut fx.app, 150, 34).contains("Now with a new comment"));
+}
+
+#[test]
+fn a_refresh_that_fails_says_which_part_failed() {
+    let mut fx = setup();
+    open_github(&mut fx.app);
+    fx.fake.reply("issue list", "HTTP 502: bad gateway\n", 1);
+    ctrl_r(&mut fx.app);
+    assert!(
+        flash(&fx.app).contains("Could not refresh GitHub"),
+        "{}",
+        flash(&fx.app)
+    );
+    assert!(flash(&fx.app).contains("HTTP 502"));
+    // the pull requests were fine and are still there
+    assert_eq!(fx.app.github.pulls.list.items.len(), 2);
+}
+
+#[test]
+fn ctrl_r_does_nothing_where_github_is_not_ready() {
+    let repo = TestRepo::new();
+    repo.commit_file("a.txt", "1\n", "init");
+    let mut app = App::new(repo.git.clone());
+    app.gh.avail = Availability::Missing;
+    ctrl_r(&mut app);
+    key(&mut app, KeyCode::F(5));
+    assert_eq!(app.tab, Tab::Changes);
+    assert!(!app.github.refreshing);
+}
+
+#[test]
+fn in_the_background_a_refresh_says_so_and_then_that_it_is_done() {
+    let mut fx = setup();
+    fx.app.jobs.enabled = true;
+    press(&mut fx.app, '7');
+    let start = Instant::now();
+    while fx.app.github.pulls.list.items.is_empty() {
+        fx.app.tick();
+        thread::sleep(Duration::from_millis(10));
+        assert!(start.elapsed() < Duration::from_secs(20), "timed out");
+    }
+    ctrl_r(&mut fx.app);
+    assert_eq!(flash(&fx.app), "Refreshing GitHub…");
+    assert!(fx.app.github.refreshing);
+    // the old list stays on screen while the new one is on its way
+    assert!(screen(&mut fx.app, 150, 30).contains("Add login form"));
+    while fx.app.github.refreshing {
+        fx.app.tick();
+        thread::sleep(Duration::from_millis(10));
+        assert!(start.elapsed() < Duration::from_secs(20), "timed out");
+    }
+    assert_eq!(flash(&fx.app), "GitHub is up to date");
+    assert_eq!(count_calls(&fx, "issue list"), 1);
+}
+
 #[test]
 fn refreshing_with_r_asks_github_again() {
     let mut fx = setup();
@@ -1264,6 +1392,11 @@ fn real_github_tab_dump() {
         thread::sleep(Duration::from_millis(20));
     }
     println!("{}\n", screen(&mut app, 140, 30));
+    ctrl_r(&mut app);
+    println!("after Ctrl+R: {}", flash(&app));
+    wait(&mut app, &|a| !a.github.refreshing);
+    println!("when done:    {}", flash(&app));
+    println!("{}\n", screen(&mut app, 140, 12));
     app.set_tab(Tab::Settings);
     press(&mut app, 'G');
     press(&mut app, 'k');

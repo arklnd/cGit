@@ -74,7 +74,7 @@ fn current(app: &App) -> Option<Pr> {
 
 // ----------------------------------------------------------------------- loading
 
-fn ensure_list(app: &mut App) {
+pub(super) fn ensure_list(app: &mut App) {
     let st = &mut app.github.pulls;
     next_page(&mut st.query, &st.list);
     let q = app.github.pulls.query.clone();

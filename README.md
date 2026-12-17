@@ -129,6 +129,7 @@ Global: `1`-`7` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` 
 | `,` `.` | previous / next section (pull requests, issues, actions) |
 | `j` `k` `g` `G` | move · `Enter` `Tab` `l` focus the right pane · `Esc` `h` back |
 | `s` `a` `/` | state filter · scope filter (everyone / mine / review requested …) · search |
+| `Ctrl+R` `F5` | refresh pull requests, issues and actions at once (`r` does that too, and refreshes git as well) |
 | `o` `y` | open in the browser · copy the link |
 | **Pull requests** | `c` check out · `n` new (fill from the commits, as a draft, write title and description, or the browser) · `m` merge (asks how, then confirms) · `v` review · `C` comment · `e` edit · `x` close / reopen · `R` ready ⇄ draft · `u` update branch · `d` diff (`Tab` flips diff ⇄ overview, `n` `N` hunk) |
 | **Issues** | `n` new · `C` comment · `x` close / reopen · `B` branch for the issue · `e` edit |

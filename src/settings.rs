@@ -120,6 +120,37 @@ impl Unchanged {
     }
 }
 
+/// The settings file for a given environment (see [`Settings::default_path`]).
+///
+/// A Windows shell has no `HOME`. Without a place of its own there, the settings could never be
+/// saved, and every restart (such as the one after an update) would start from the defaults.
+/// Someone who does have a `HOME` there (Git Bash) and already keeps the file under
+/// `~/.config` keeps using it, so nobody's settings move.
+pub fn config_path(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    windows: bool,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let var = |key: &str| get(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let file = |dir: PathBuf| dir.join("cgit").join("settings.conf");
+    if let Some(p) = var("CGIT_CONFIG") {
+        return Some(p);
+    }
+    if let Some(xdg) = var("XDG_CONFIG_HOME") {
+        return Some(file(xdg));
+    }
+    let dotconfig = var("HOME").map(|home| file(home.join(".config")));
+    if !windows {
+        return dotconfig;
+    }
+    if let Some(existing) = dotconfig.filter(|p| exists(p)) {
+        return Some(existing);
+    }
+    var("APPDATA")
+        .or_else(|| var("USERPROFILE").map(|home| home.join("AppData").join("Roaming")))
+        .map(file)
+}
+
 pub const CONTEXT_CHOICES: [u8; 5] = [1, 3, 5, 8, 12];
 pub const TAB_CHOICES: [u8; 3] = [2, 4, 8];
 
@@ -271,16 +302,11 @@ impl Settings {
         text
     }
 
-    /// `$CGIT_CONFIG`, else `$XDG_CONFIG_HOME/cgit/settings.conf`, else `~/.config/cgit/settings.conf`.
+    /// Where the settings are kept: `$CGIT_CONFIG`, else `$XDG_CONFIG_HOME/cgit/settings.conf`,
+    /// else `~/.config/cgit/settings.conf`; on Windows, where there is usually no `HOME`,
+    /// `%APPDATA%\cgit\settings.conf`.
     pub fn default_path() -> Option<PathBuf> {
-        if let Some(p) = std::env::var_os("CGIT_CONFIG") {
-            return Some(PathBuf::from(p));
-        }
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(base.join("cgit").join("settings.conf"))
+        config_path(|k| std::env::var_os(k), cfg!(windows), |p| p.is_file())
     }
 
     pub fn load(path: &Path) -> Settings {
@@ -300,6 +326,89 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(vars: &[(&str, &str)], windows: bool, existing: &[&str]) -> Option<String> {
+        let get = |k: &str| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| std::ffi::OsString::from(v))
+        };
+        let exists = |p: &Path| existing.iter().any(|e| Path::new(e) == p);
+        config_path(get, windows, exists).map(|p| p.to_string_lossy().replace('\\', "/"))
+    }
+
+    #[test]
+    fn a_windows_shell_without_home_still_gets_a_settings_file() {
+        // the usual Windows environment: no HOME, no XDG_CONFIG_HOME
+        let env = [
+            ("APPDATA", "C:/Users/me/AppData/Roaming"),
+            ("USERPROFILE", "C:/Users/me"),
+        ];
+        assert_eq!(
+            at(&env, true, &[]).as_deref(),
+            Some("C:/Users/me/AppData/Roaming/cgit/settings.conf"),
+            "before this, there was no file at all and every setting was lost on restart"
+        );
+        // APPDATA missing: derive it from the profile
+        assert_eq!(
+            at(&[("USERPROFILE", "C:/Users/me")], true, &[]).as_deref(),
+            Some("C:/Users/me/AppData/Roaming/cgit/settings.conf")
+        );
+        // nothing to go by
+        assert_eq!(at(&[], true, &[]), None);
+    }
+
+    #[test]
+    fn a_windows_user_with_a_home_keeps_the_file_they_already_have() {
+        let env = [
+            ("HOME", "C:/Users/me"),
+            ("APPDATA", "C:/Users/me/AppData/Roaming"),
+        ];
+        let old = "C:/Users/me/.config/cgit/settings.conf";
+        assert_eq!(at(&env, true, &[old]).as_deref(), Some(old));
+        // a HOME without a file yet does not pull new settings away from the proper place
+        assert_eq!(
+            at(&env, true, &[]).as_deref(),
+            Some("C:/Users/me/AppData/Roaming/cgit/settings.conf")
+        );
+    }
+
+    #[test]
+    fn elsewhere_nothing_changes() {
+        let env = [("HOME", "/home/me")];
+        assert_eq!(
+            at(&env, false, &[]).as_deref(),
+            Some("/home/me/.config/cgit/settings.conf")
+        );
+        // APPDATA means nothing off Windows
+        assert_eq!(
+            at(&[("APPDATA", "/x")], false, &[]),
+            None,
+            "no HOME, no file: as before"
+        );
+        // the overrides win everywhere, in the same order as ever
+        let both = [
+            ("CGIT_CONFIG", "/etc/cgit.conf"),
+            ("XDG_CONFIG_HOME", "/xdg"),
+            ("HOME", "/home/me"),
+        ];
+        for windows in [false, true] {
+            assert_eq!(at(&both, windows, &[]).as_deref(), Some("/etc/cgit.conf"));
+        }
+        assert_eq!(
+            at(&both[1..], false, &[]).as_deref(),
+            Some("/xdg/cgit/settings.conf")
+        );
+        assert_eq!(
+            at(&both[1..], true, &[]).as_deref(),
+            Some("/xdg/cgit/settings.conf")
+        );
+        // empty variables count as unset
+        assert_eq!(
+            at(&[("XDG_CONFIG_HOME", ""), ("HOME", "/home/me")], false, &[]).as_deref(),
+            Some("/home/me/.config/cgit/settings.conf")
+        );
+    }
 
     #[test]
     fn round_trips_through_text() {

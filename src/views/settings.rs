@@ -1355,7 +1355,10 @@ fn draw_details(app: &App, f: &mut Frame, area: Rect) {
     lines.push(Line::styled(
         match &app.settings_path {
             Some(p) => format!("Display options are saved in {}", p.display()),
-            None => "Display options are not saved (no config directory)".to_string(),
+            None => {
+                "Display options are not saved (no config directory; set CGIT_CONFIG to a file)"
+                    .to_string()
+            }
         },
         theme::muted(),
     ));

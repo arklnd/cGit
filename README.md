@@ -220,7 +220,10 @@ identity settings and keeps your commit message for when you are back.
   back to unified under 70 columns, and are never used for conflicted (combined) diffs.
 * **Identity and remotes are plain `git config` / `git remote` calls**, so nothing is stored
   outside git. Display options live in their own small file:
-  `$CGIT_CONFIG`, else `$XDG_CONFIG_HOME/cgit/settings.conf`, else `~/.config/cgit/settings.conf`.
+  `$CGIT_CONFIG`, else `$XDG_CONFIG_HOME/cgit/settings.conf`, else `~/.config/cgit/settings.conf`;
+  on Windows, where there is normally no `HOME`, `%APPDATA%\cgit\settings.conf` (a
+  `~/.config/cgit/settings.conf` that already exists there, for example with Git Bash, is kept in
+  use). The file survives updates: `cGit --update` only replaces the program.
 * **Stage all / unstage all are conflict-safe.** They act on an explicit list of files rather than
   running `git add -A` / `git reset`. `git add -A` would mark conflicted files as resolved with the
   conflict markers still inside, and a plain `git reset` during a merge throws the merge state

@@ -64,7 +64,7 @@ cGit --update --channel pre-release    # also consider the builds made for every
 |---|---|
 | **1 Changes** | Staged / unstaged / conflicted files with a live diff. Stage or unstage files, **single hunks, or everything at once**; discard, stash, commit (with amend), open a file in `$VISUAL`/`$EDITOR` (from a diff: at the selected hunk). Refreshes by itself when files change on disk. |
 | **2 History** | Commit graph drawn with rounded box characters (`●` commit, `○` merge, `◉` HEAD, `│ ╭ ╮ ╰ ╯ ├ ┤ ┬ ┴ ┼ ─` for lanes, forks, merges and crossings), one row per commit, one color per branch, plus branch/tag/remote badges. Commit details, per-file diffs with `+/−` counts, zoom mode, search (subject, author, ref name or commit hash, short or full, one or several separated by spaces or commas, even for commits that are not paged in yet; `n` `N` step through the matches), all-branches vs current-branch scope, older commits are paged in on demand, and details load in the background so scrolling stays smooth. Checkout, branch here, tag, cherry-pick, revert, reset (soft/mixed/hard), copy hash. |
-| **3 Branches** | Local, remote and tag lists with ahead/behind, what is unique to each side, switch, create, rename, delete (local, remote, tag), merge (ff / no-ff / squash), rebase. |
+| **3 Branches** | Local, remote and tag lists with ahead/behind, what is unique to each side, switch, create, rename, delete (local, remote, tag), merge (ff / no-ff / squash), rebase, copy hash. |
 | **4 Stashes** | List, preview the diff, new stash (includes untracked files), apply, pop, drop, branch from stash. |
 | **6 Settings** | **Git identity**: view and edit `user.name` / `user.email` for *this repository* and *globally*, see which one wins, remove a value. **Diff options**: unified or **side-by-side** layout, four independent **side-by-side** switches (**align lines**, so matching lines share a row even when a block was re-indented; **hatched gaps** where a side has no line; **word highlights** inside changed lines, worked out like VS Code does; **`+`/`-` markers** next to the line numbers: all off is the classic look, all on is the way VS Code shows a diff), **fold unchanged areas or show the whole file**, ignore whitespace, context lines, tab width and the **syntax colour theme** with a live preview (all global: they apply to every diff in every tab). **Interface**: turn mouse support on or off. **Updates**: whether a newer cGit exists (Enter checks again), switch the daily check off, choose stable or pre-release builds. **Remotes**: list, add, change URL, rename, remove, and fetch a single remote. **GitHub**: what `gh` can do here (not installed, not logged in, no GitHub remote, or ready as which user), `Enter` logs in, and a switch for the whole integration. |
 | **5 Conflicts** | Resolve each hunk with *current / incoming / both / neither*, undo, save and stage; take a whole side; keep/remove files for delete conflicts; continue, abort or skip the running merge, rebase, cherry-pick or revert. Conflicts found after any operation take you here automatically. |
@@ -110,7 +110,7 @@ Global: `1`-`7` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` 
 | `c` / `A` | commit / amend (`c` offers to stage everything if nothing is staged; `Ctrl+S` commits) | `a` | all branches ⇄ current |
 | `d` / `D` | discard file / everything | `c` `B` `t` | checkout / new branch / tag |
 | `s` | stash | `C` `v` `R` | cherry-pick / revert / reset |
-| `e` | open in editor (in the diff: at the hunk) | `y` | copy hash (OSC 52) |
+| `e` | open in editor (in the diff: at the hunk) | `y` `Y` | copy the full hash / the parent's hash (OSC 52), in any pane |
 
 | Branches | | Stashes | | Conflicts | |
 |---|---|---|---|---|---|
@@ -120,13 +120,16 @@ Global: `1`-`7` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` 
 | `m` / `R` | merge / rebase | `d` | drop | `s` | save and stage |
 | `e` | rename | `B` | branch from stash | `O` `T` | take whole side |
 | `/` | filter | | | `C` `A` `S` | continue / abort / skip |
+| `y` | copy hash (OSC 52) | | | | |
+
+In the History and Branches details you can also click the commit hash, or the `y copy hash` chip on the top border of the pane, to copy the full hash. In the History details each hash on the `Parents` line copies that parent's full hash when clicked; `Y` does the same from the keyboard (a merge commit asks which parent).
 
 ### Editing from a diff
 
 In every diff viewer (Changes, History, Stashes and the diff of a pull request) `e` opens the file of
-the selected hunk in `$VISUAL` / `$EDITOR` (`vi` when neither is set) with the cursor on the first
-changed line of that hunk. Pick the hunk with `n` `N`, by scrolling, or by clicking it. When the
-editor exits, cGit refreshes.
+the selected hunk in `$VISUAL` / `$EDITOR` (`vim` when neither is set, or `vi` when vim is not
+installed) with the cursor on the first changed line of that hunk. Pick the hunk with `n` `N`, by
+scrolling, or by clicking it. When the editor exits, cGit refreshes.
 
 * The line is passed the way the editor expects it: `+N` for vim, nvim, vi, nano, emacs, micro and
   kak, `-g file:N` for VS Code (`code`, `codium`, `cursor`), `file:N` for `hx`, `subl` and `zed`. Any

@@ -544,7 +544,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("s", "stash changes (includes untracked files)"),
             (
                 "e",
-                "open file in $VISUAL / $EDITOR (inside the diff: at the selected hunk)",
+                "open file in $VISUAL / $EDITOR, else vim, else vi (inside the diff: at the selected hunk)",
             ),
         ],
     ),
@@ -570,7 +570,14 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "t",
                 "tag commit    C cherry-pick    v revert    R reset menu",
             ),
-            ("y", "copy commit hash to the clipboard (OSC 52)"),
+            (
+                "y",
+                "copy the full commit hash to the clipboard (OSC 52); from any pane, or click the hash or the y chip",
+            ),
+            (
+                "Y",
+                "copy the full hash of the parent (a merge asks which one), or click a parent on the Parents line",
+            ),
             (
                 "e",
                 "in the diff: open the file at the selected hunk (the work-tree copy, so the line can be off)",
@@ -591,6 +598,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "merge selection into current   R  rebase current onto it",
             ),
             ("/", "filter list"),
+            (
+                "y",
+                "copy the commit hash to the clipboard (OSC 52), or click the hash or the y chip",
+            ),
         ],
     ),
     (

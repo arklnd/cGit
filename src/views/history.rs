@@ -16,14 +16,14 @@ use crate::git::log::LogScope;
 use crate::git::{Commit, CommitFile, Git, RefKind, RefLabel};
 use crate::graph::{self, Graph};
 use crate::graphview;
-use crate::hits::{Hits, Pane};
+use crate::hits::{Hit, Hits, Pane};
 use crate::jobs::JobResult;
 use crate::listview::{RowList, Scroll, render_rows};
 use crate::panes::{self, Divider};
 use crate::popup::{ConfirmPopup, InputPopup, MenuPopup, Popup};
 use crate::theme;
-use crate::util::{base64, truncate, width};
-use crate::views::{move_sel, pane_block, title};
+use crate::util::{truncate, width};
+use crate::views::{copy_commit_hash, copy_hash_chip, move_sel, pane_block, title};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Focus {
@@ -759,13 +759,8 @@ fn graph_key(app: &mut App, key: KeyEvent) -> bool {
                 ],
             )));
         }
-        KeyCode::Char('y') => {
-            copy_to_clipboard(&commit.hash);
-            app.flash_ok(format!(
-                "Copied {} (needs a terminal with OSC 52 support)",
-                commit.short()
-            ));
-        }
+        KeyCode::Char('y') => copy_hash(app),
+        KeyCode::Char('Y') => copy_parent(app, None),
         _ => return false,
     }
     true
@@ -789,11 +784,66 @@ fn toggle_scope(app: &mut App) -> bool {
     true
 }
 
-fn copy_to_clipboard(text: &str) {
-    use std::io::Write;
-    let mut out = std::io::stdout();
-    let _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
-    let _ = out.flush();
+/// Copy the full hash of the selected commit: the `y` key in every pane, and a click on the hash
+/// or on the chip in the details.
+pub fn copy_hash(app: &mut App) {
+    let Some(commit) = selected_commit(&app.history) else {
+        return;
+    };
+    let hash = commit.hash.clone();
+    copy_commit_hash(app, "commit ", &hash);
+}
+
+/// What a parent is called in a message: "parent" for the only one, "parent 2" among several.
+fn parent_name(count: usize, index: usize) -> String {
+    if count > 1 {
+        format!("parent {} ", index + 1)
+    } else {
+        "parent ".to_string()
+    }
+}
+
+/// Copy the full hash of a parent of the selected commit. A click on a parent in the details
+/// names it (`Some`); the `Y` key (`None`) takes the only parent, and for a merge asks which one.
+pub fn copy_parent(app: &mut App, index: Option<usize>) {
+    let Some(commit) = selected_commit(&app.history) else {
+        return;
+    };
+    let (parents, short) = (commit.parents.clone(), commit.short().to_string());
+    let count = parents.len();
+    match (index, count) {
+        (_, 0) => app.flash_info("This commit has no parent: it is the first one"),
+        (Some(i), _) => {
+            if let Some(hash) = parents.get(i) {
+                copy_commit_hash(app, &parent_name(count, i), hash);
+            }
+        }
+        (None, 1) => copy_commit_hash(app, &parent_name(1, 0), &parents[0]),
+        (None, _) => {
+            let items = parents
+                .into_iter()
+                .enumerate()
+                .map(|(i, hash)| {
+                    let subject = app
+                        .history
+                        .commits
+                        .iter()
+                        .find(|c| c.hash == hash)
+                        .map(|c| format!("  {}", truncate(&c.subject, 50)))
+                        .unwrap_or_default();
+                    let label = format!("Parent {}  {}{subject}", i + 1, short_hash(&hash));
+                    let action = Action::Custom(Box::new(move |app: &mut App| {
+                        copy_commit_hash(app, &parent_name(count, i), &hash);
+                    }));
+                    (label, action)
+                })
+                .collect();
+            app.popup = Some(Popup::Menu(MenuPopup::new(
+                format!("Copy a parent hash of {short}"),
+                items,
+            )));
+        }
+    }
 }
 
 fn files_key(app: &mut App, key: KeyEvent) -> bool {
@@ -820,6 +870,8 @@ fn files_key(app: &mut App, key: KeyEvent) -> bool {
         }
         KeyCode::PageDown => app.history.diff.page(1),
         KeyCode::PageUp => app.history.diff.page(-1),
+        KeyCode::Char('y') => copy_hash(app),
+        KeyCode::Char('Y') => copy_parent(app, None),
         _ => return false,
     }
     true
@@ -848,6 +900,8 @@ fn diff_key(app: &mut App, key: KeyEvent) -> bool {
             let target = diff.edit_target();
             app.edit_hunk(target);
         }
+        KeyCode::Char('y') => copy_hash(app),
+        KeyCode::Char('Y') => copy_parent(app, None),
         _ => return false,
     }
     true
@@ -997,10 +1051,22 @@ fn draw_graph(st: &mut State, hits: &mut Hits, f: &mut Frame, area: Rect) {
     });
 }
 
+/// What the first line of the commit details starts with, before the hash.
+const COMMIT_LABEL: &str = "commit ";
+/// What the parents line starts with, and which line of the details it is (after the commit,
+/// author and date lines), so that a click can be matched to the hash under it.
+const PARENTS_LABEL: &str = "Parents ";
+const PARENTS_ROW: u16 = 3;
+
+/// The abbreviation of a hash shown on screen.
+fn short_hash(hash: &str) -> &str {
+    &hash[..hash.len().min(7)]
+}
+
 fn detail_info(c: &Commit, d: &Detail, loading: bool) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::from(vec![
-            Span::styled("commit ", theme::muted()),
+            Span::styled(COMMIT_LABEL, theme::muted()),
             Span::styled(c.hash.clone(), Style::new().fg(Color::Yellow)),
         ]),
         Line::from(vec![
@@ -1015,13 +1081,9 @@ fn detail_info(c: &Commit, d: &Detail, loading: bool) -> Vec<Line<'static>> {
         ]),
     ];
     if !d.parents.is_empty() {
-        let p: Vec<String> = d
-            .parents
-            .iter()
-            .map(|p| p[..p.len().min(7)].to_string())
-            .collect();
+        let p: Vec<&str> = d.parents.iter().map(|p| short_hash(p)).collect();
         let mut spans = vec![
-            Span::styled("Parents ", theme::muted()),
+            Span::styled(PARENTS_LABEL, theme::muted()),
             Span::styled(p.join(" "), Style::new().fg(Color::Yellow)),
         ];
         if c.is_merge() {
@@ -1096,10 +1158,32 @@ fn draw_detail(
     .areas(area);
     panes::rows(hits, Divider::HistoryFiles, files_a, area.height, max_files);
 
-    let block = pane_block(title(format!("Commit {}", commit.short()), false), false);
+    let heading = title(format!("Commit {}", commit.short()), false);
+    let heading_w = heading.width();
+    let block = pane_block(heading, false);
     let inner = block.inner(info_a);
     f.render_widget(block, info_a);
     f.render_widget(Paragraph::new(info).wrap(Wrap { trim: false }), inner);
+    copy_hash_chip(f, hits, info_a, heading_w);
+    // the hash on the first line copies too, unless the line is narrow enough to wrap
+    let label_w = width(COMMIT_LABEL) as u16;
+    let hash_w = commit.hash.len() as u16;
+    if inner.width >= label_w + hash_w {
+        let at = Rect::new(inner.x + label_w, inner.y, hash_w, 1);
+        hits.add(at.intersection(inner), Hit::CopyHash);
+    }
+    // so does each parent on the parents line (again only while the line does not wrap)
+    let shown: Vec<&str> = commit.parents.iter().map(|p| short_hash(p)).collect();
+    let line_w = width(PARENTS_LABEL) + shown.iter().map(|s| width(s) + 1).sum::<usize>();
+    // (the sum counts a space after every hash, one more than the line has)
+    if !shown.is_empty() && inner.width as usize + 1 >= line_w {
+        let mut x = inner.x + width(PARENTS_LABEL) as u16;
+        for (i, s) in shown.iter().enumerate() {
+            let at = Rect::new(x, inner.y + PARENTS_ROW, width(s) as u16, 1);
+            hits.add(at.intersection(inner), Hit::CopyParent(i));
+            x += width(s) as u16 + 1;
+        }
+    }
 
     // files
     let files_focus = st.focus == Focus::Files;
@@ -1247,6 +1331,122 @@ mod tests {
         app.history.focus = Focus::Files;
         app.on_key(press('e'));
         assert!(app.external.is_none());
+    }
+
+    #[test]
+    fn y_copies_the_commit_hash_from_every_pane() {
+        let (r, mut app) = repo_with_history();
+        app.set_tab(crate::app::Tab::History);
+        app.on_key(press('j'));
+        let want = selected_commit(&app.history).unwrap().hash.clone();
+        assert_ne!(want, hash_of(&r, "HEAD"), "not just the newest commit");
+
+        for focus in [Focus::Graph, Focus::Files, Focus::Diff] {
+            app.history.focus = focus;
+            app.flash = None;
+            crate::util::take_copied();
+            app.on_key(press('y'));
+            assert_eq!(
+                crate::util::take_copied().as_deref(),
+                Some(want.as_str()),
+                "{focus:?}: the full hash"
+            );
+            let f = app.flash.as_ref().unwrap_or_else(|| panic!("{focus:?}"));
+            assert_eq!(
+                f.text,
+                format!("Copied commit {want} (needs a terminal with OSC 52 support)"),
+                "{focus:?}: the message shows the whole hash"
+            );
+        }
+    }
+
+    #[test]
+    fn capital_y_copies_a_parent_and_a_merge_asks_which_one() {
+        let (r, mut app) = repo_with_history();
+        app.set_tab(crate::app::Tab::History);
+        assert!(selected_commit(&app.history).unwrap().is_merge());
+        let (p1, p2) = (hash_of(&r, "HEAD^1"), hash_of(&r, "HEAD^2"));
+        let said = |what: &str, h: &str| {
+            format!("Copied {what}{h} (needs a terminal with OSC 52 support)")
+        };
+
+        for focus in [Focus::Graph, Focus::Files, Focus::Diff] {
+            app.history.focus = focus;
+            app.flash = None;
+            crate::util::take_copied();
+            app.on_key(press('Y'));
+            assert!(matches!(app.popup, Some(Popup::Menu(_))), "{focus:?}");
+            assert_eq!(crate::util::take_copied(), None, "nothing before choosing");
+            if focus == Focus::Graph {
+                let screen = render(&mut app, 120, 30);
+                assert!(
+                    screen.contains("Parent 1") && screen.contains("main work"),
+                    "{screen}"
+                );
+                assert!(
+                    screen.contains("Parent 2") && screen.contains("feature work"),
+                    "the subjects tell the parents apart:\n{screen}"
+                );
+            }
+            app.on_key(press('2'));
+            assert!(app.popup.is_none(), "{focus:?}");
+            assert_eq!(crate::util::take_copied(), Some(p2.clone()), "{focus:?}");
+            assert_eq!(app.flash.as_ref().unwrap().text, said("parent 2 ", &p2));
+        }
+        app.on_key(press('Y'));
+        app.on_key(press('1'));
+        assert_eq!(crate::util::take_copied(), Some(p1.clone()));
+        assert_eq!(app.flash.as_ref().unwrap().text, said("parent 1 ", &p1));
+
+        // an ordinary commit has one parent: no question
+        let at = |app: &App, subject: &str| {
+            app.history
+                .commits
+                .iter()
+                .position(|c| c.subject == subject)
+                .unwrap()
+        };
+        app.history.focus = Focus::Graph;
+        app.history.selected = at(&app, "main work");
+        let parent = hash_of(&r, "main^1^");
+        app.on_key(press('Y'));
+        assert!(app.popup.is_none());
+        assert_eq!(crate::util::take_copied(), Some(parent.clone()));
+        assert_eq!(app.flash.as_ref().unwrap().text, said("parent ", &parent));
+
+        // the first commit has none
+        app.history.selected = at(&app, "first commit");
+        app.flash = None;
+        app.on_key(press('Y'));
+        assert!(app.popup.is_none());
+        assert_eq!(crate::util::take_copied(), None);
+        assert!(
+            app.flash.as_ref().unwrap().text.contains("no parent"),
+            "{:?}",
+            app.flash.as_ref().map(|f| &f.text)
+        );
+    }
+
+    #[test]
+    fn capital_y_without_commits_does_nothing() {
+        let r = TestRepo::new();
+        let mut app = App::new(r.git.clone());
+        app.set_tab(crate::app::Tab::History);
+        crate::util::take_copied();
+        app.on_key(press('Y'));
+        assert!(app.flash.is_none() && app.popup.is_none());
+        assert_eq!(crate::util::take_copied(), None);
+    }
+
+    #[test]
+    fn y_without_commits_does_nothing() {
+        let r = TestRepo::new();
+        let mut app = App::new(r.git.clone());
+        app.set_tab(crate::app::Tab::History);
+        crate::util::take_copied();
+        app.on_key(press('y'));
+        assert!(app.flash.is_none());
+        assert_eq!(crate::util::take_copied(), None);
     }
 
     #[test]

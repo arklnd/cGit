@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -183,6 +183,64 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
+/// Put `text` on the clipboard of the terminal (OSC 52). A terminal without support ignores it.
+#[cfg(not(test))]
+pub fn copy_to_clipboard(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
+    let _ = out.flush();
+}
+
+/// Tests keep what was copied rather than write to (and overwrite the clipboard of) the terminal
+/// that runs them. Read it back with [`take_copied`].
+#[cfg(test)]
+pub fn copy_to_clipboard(text: &str) {
+    COPIED.with(|c| *c.borrow_mut() = Some(text.to_string()));
+}
+
+#[cfg(test)]
+thread_local! {
+    static COPIED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What [`copy_to_clipboard`] was last given on this thread, if anything since the last call.
+#[cfg(test)]
+pub fn take_copied() -> Option<String> {
+    COPIED.with(|c| c.borrow_mut().take())
+}
+
+/// The editor to run: `$VISUAL`, else `$EDITOR`, else `vim` when it is on `PATH`, else `vi`.
+/// A variable that is set but blank counts as not set.
+pub fn choose_editor(
+    visual: Option<String>,
+    editor: Option<String>,
+    path: Option<&OsStr>,
+) -> String {
+    let set = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+    set(visual)
+        .or_else(|| set(editor))
+        .unwrap_or_else(|| if on_path("vim", path) { "vim" } else { "vi" }.to_string())
+}
+
+/// [`choose_editor`] for the environment cGit runs in.
+pub fn editor_from_env() -> String {
+    choose_editor(
+        std::env::var("VISUAL").ok(),
+        std::env::var("EDITOR").ok(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+fn on_path(program: &str, path: Option<&OsStr>) -> bool {
+    let Some(path) = path else { return false };
+    std::env::split_paths(path).any(|dir| {
+        ["", ".exe"]
+            .iter()
+            .any(|ext| dir.join(format!("{program}{ext}")).is_file())
+    })
+}
+
 /// What `editor` (a command line such as `vim -p`) must be run with to open `path`, at `line`
 /// when it is known and the editor is one whose way of jumping to a line is known too. An
 /// editor that is not recognised simply opens the file.
@@ -236,6 +294,41 @@ mod tests {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect(),
         )
+    }
+
+    fn s(v: &str) -> Option<String> {
+        Some(v.to_string())
+    }
+
+    #[test]
+    fn visual_beats_editor_beats_the_fallbacks() {
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(bin.path().join("vim"), "").unwrap();
+        let with_vim = Some(bin.path().as_os_str());
+
+        assert_eq!(choose_editor(s("nvim"), s("nano"), with_vim), "nvim");
+        assert_eq!(choose_editor(None, s("nano"), with_vim), "nano");
+        assert_eq!(
+            choose_editor(s(""), s("nano"), with_vim),
+            "nano",
+            "blank counts as unset"
+        );
+        assert_eq!(choose_editor(s("  "), s(" "), with_vim), "vim");
+        assert_eq!(choose_editor(None, None, with_vim), "vim");
+    }
+
+    #[test]
+    fn vi_is_the_last_resort_when_vim_is_not_installed() {
+        let empty = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("nano"), "").unwrap();
+        let path = std::env::join_paths([empty.path(), other.path()]).unwrap();
+        assert_eq!(choose_editor(None, None, Some(&path)), "vi");
+        assert_eq!(choose_editor(None, None, None), "vi", "no PATH at all");
+
+        // vim is found in any directory of PATH, also behind others
+        std::fs::write(other.path().join("vim"), "").unwrap();
+        assert_eq!(choose_editor(None, None, Some(&path)), "vim");
     }
 
     #[test]

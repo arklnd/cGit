@@ -32,7 +32,7 @@ use crate::hits::{Hit, Hits, Pane};
 use crate::jobs::{GhData, GhError, GhJob, JobResult};
 use crate::listview::{RowList, Scroll, render_rows};
 use crate::theme;
-use crate::util::{base64, width};
+use crate::util::{copy_to_clipboard, width};
 use crate::views::{move_sel, pane_block};
 
 use text::TextView;
@@ -508,14 +508,6 @@ pub fn scroll_keys(view: &mut TextView, key: KeyEvent) -> bool {
         _ => return false,
     }
     true
-}
-
-/// Put `text` on the clipboard of the terminal (OSC 52), like the commit hash in History.
-pub fn copy_to_clipboard(text: &str) {
-    use std::io::Write;
-    let mut out = std::io::stdout();
-    let _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
-    let _ = out.flush();
 }
 
 // ---------------------------------------------------------------------- drawing

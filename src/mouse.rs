@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
-use crate::app::App;
+use crate::app::{App, Tab};
 use crate::hits::{Hit, Pane, track_ratio, track_ratio_x};
 use crate::views;
 
@@ -74,6 +74,16 @@ impl App {
             }
             Hit::Layout => self.toggle_diff_layout(),
             Hit::Unchanged => self.toggle_unchanged(),
+            Hit::CopyHash => match self.tab {
+                Tab::History => views::history::copy_hash(self),
+                Tab::Branches => views::branches::copy_hash(self),
+                _ => {}
+            },
+            Hit::CopyParent(i) => {
+                if self.tab == Tab::History {
+                    views::history::copy_parent(self, Some(i));
+                }
+            }
             Hit::Bar(pane) => {
                 self.drag = Some((hit, rect));
                 self.scroll_to(pane, track_ratio(rect, y));
@@ -836,6 +846,191 @@ mod tests {
         click(&mut app, Hit::Row(Pane::HistoryGraph, 4));
         click(&mut app, Hit::Row(Pane::HistoryGraph, 4));
         assert!(app.history.zoom);
+    }
+
+    /// Screen column and row where `needle` starts.
+    fn find_on_screen(screen: &str, needle: &str) -> (u16, u16) {
+        for (y, line) in screen.lines().enumerate() {
+            if let Some(byte) = line.find(needle) {
+                return (line[..byte].chars().count() as u16, y as u16);
+            }
+        }
+        panic!("{needle:?} is not on screen:\n{screen}");
+    }
+
+    /// What the last click or key put on the clipboard: the full hash and the message.
+    fn took(app: &mut App) -> (Option<String>, Option<String>) {
+        let flash = app.flash.take().map(|f| f.text);
+        (crate::util::take_copied(), flash)
+    }
+
+    /// What `took` gives when `hash` was copied as `what` ("commit ", "parent 2 "): the message
+    /// names the whole hash.
+    fn put(what: &str, hash: &str) -> (Option<String>, Option<String>) {
+        let msg = format!("Copied {what}{hash} (needs a terminal with OSC 52 support)");
+        (Some(hash.to_string()), Some(msg))
+    }
+
+    const NOTHING: (Option<String>, Option<String>) = (None, None);
+
+    #[test]
+    fn clicking_the_hash_or_the_chip_in_the_history_details_copies_the_commit_hash() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "first");
+        r.commit_file("b.txt", "2\n", "second");
+        let head = r.git.run(["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let mut app = App::new(r.git.clone());
+        app.set_tab(Tab::History);
+        let screen = draw(&mut app, 140, 30);
+        took(&mut app);
+
+        // the chip sits on the top border of the details, beside "Commit <short>"
+        let chip = at(&app, Hit::CopyHash);
+        let row = screen.lines().nth(chip.y as usize).unwrap();
+        assert!(
+            row.contains(&format!("Commit {}", &head[..7])) && row.contains("y copy hash"),
+            "{screen}"
+        );
+        click(&mut app, Hit::CopyHash);
+        assert_eq!(took(&mut app), put("commit ", &head), "chip");
+
+        // so does the hash itself, but not the word before it or what follows it
+        let (x, y) = find_on_screen(&screen, &format!("commit {head}"));
+        click_at(&mut app, x + 2, y);
+        assert_eq!(took(&mut app), NOTHING, "the label is not the hash");
+        click_at(&mut app, x + 7 + 20, y);
+        assert_eq!(took(&mut app), put("commit ", &head), "hash");
+        click_at(&mut app, x + 7 + head.len() as u16, y);
+        assert_eq!(took(&mut app), NOTHING, "one column past the hash");
+
+        // the zoomed details have it too
+        app.history.zoom = true;
+        draw(&mut app, 140, 30);
+        click(&mut app, Hit::CopyHash);
+        assert_eq!(took(&mut app), put("commit ", &head), "zoom");
+    }
+
+    #[test]
+    fn the_history_chip_follows_the_selected_commit_and_gives_way_in_a_narrow_pane() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "first");
+        r.commit_file("b.txt", "2\n", "second");
+        let first = r
+            .git
+            .run(["rev-parse", "HEAD~1"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let mut app = App::new(r.git.clone());
+        app.set_tab(Tab::History);
+        draw(&mut app, 140, 30);
+        click(&mut app, Hit::Row(Pane::HistoryGraph, 1));
+        draw(&mut app, 140, 30);
+        took(&mut app);
+        click(&mut app, Hit::CopyHash);
+        assert_eq!(took(&mut app), put("commit ", &first));
+
+        // no room beside the title: no chip and no dead click target, the `y` key remains
+        draw(&mut app, 60, 30);
+        assert!(app.hits.find(Hit::CopyHash).is_none());
+        key(&mut app, 'y');
+        assert_eq!(took(&mut app), put("commit ", &first));
+    }
+
+    #[test]
+    fn clicking_the_hash_or_the_chip_in_the_branch_details_copies_the_commit_hash() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "init");
+        r.sh(&["branch", "topic"]);
+        let head = r.git.run(["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let short = r.git.run(["rev-parse", "--short", "HEAD"]).unwrap();
+        let short = short.trim();
+        let mut app = App::new(r.git.clone());
+        app.set_tab(Tab::Branches);
+        let screen = draw(&mut app, 120, 24);
+        took(&mut app);
+
+        let chip = at(&app, Hit::CopyHash);
+        let row = screen.lines().nth(chip.y as usize).unwrap();
+        assert!(
+            row.contains("Details") && row.contains("y copy hash"),
+            "{screen}"
+        );
+        click(&mut app, Hit::CopyHash);
+        assert_eq!(took(&mut app), put("commit ", &head), "chip");
+
+        let (x, y) = find_on_screen(&screen, &format!("{short} init"));
+        click_at(&mut app, x + 2, y);
+        assert_eq!(took(&mut app), put("commit ", &head), "hash");
+        click_at(&mut app, x + short.len() as u16 + 2, y);
+        assert_eq!(took(&mut app), NOTHING, "the subject beside it is no hash");
+        assert_eq!(
+            app.branch_view.selected, 0,
+            "copying does not move the selection"
+        );
+    }
+
+    #[test]
+    fn clicking_a_parent_in_the_history_details_copies_its_full_hash() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "first");
+        r.sh(&["switch", "-q", "-c", "feature"]);
+        r.commit_file("b.txt", "b\n", "feature work");
+        r.sh(&["switch", "-q", "main"]);
+        r.commit_file("c.txt", "c\n", "main work");
+        r.sh(&["merge", "-q", "--no-ff", "--no-edit", "feature"]);
+        let rev = |s: &str| r.git.run(["rev-parse", s]).unwrap().trim().to_string();
+        let (p1, p2, root) = (rev("HEAD^1"), rev("HEAD^2"), rev("HEAD^1^"));
+        let mut app = App::new(r.git.clone());
+        app.set_tab(Tab::History);
+
+        // the merge: two parents side by side after "Parents " (8 columns), 7 wide each
+        let screen = draw(&mut app, 140, 30);
+        took(&mut app);
+        let (x, y) = find_on_screen(&screen, &format!("Parents {} {}", &p1[..7], &p2[..7]));
+        click_at(&mut app, x + 8 + 3, y);
+        assert_eq!(took(&mut app), put("parent 1 ", &p1), "first parent");
+        click_at(&mut app, x + 8 + 8 + 3, y);
+        assert_eq!(took(&mut app), put("parent 2 ", &p2), "second parent");
+        click_at(&mut app, x + 8 + 7, y);
+        assert_eq!(took(&mut app), NOTHING, "the gap between them");
+        click_at(&mut app, x + 2, y);
+        assert_eq!(took(&mut app), NOTHING, "the word 'Parents'");
+        click_at(&mut app, x + 8 + 8 + 7 + 2, y);
+        assert_eq!(took(&mut app), NOTHING, "past the last one, at '(merge)'");
+
+        // an ordinary commit has just the one, which is not numbered
+        let at = |app: &App, subject: &str| {
+            app.history
+                .commits
+                .iter()
+                .position(|c| c.subject == subject)
+                .unwrap()
+        };
+        app.history.selected = at(&app, "main work");
+        app.sync();
+        let screen = draw(&mut app, 140, 30);
+        let (x, y) = find_on_screen(&screen, &format!("Parents {}", &root[..7]));
+        click_at(&mut app, x + 8, y);
+        assert_eq!(took(&mut app), put("parent ", &root));
+
+        // the first commit has no parents line and nothing to click
+        app.history.selected = at(&app, "first");
+        app.sync();
+        let screen = draw(&mut app, 140, 30);
+        assert!(!screen.contains("Parents "), "{screen}");
+        assert!(app.hits.find(Hit::CopyParent(0)).is_none());
+    }
+
+    #[test]
+    fn branch_details_without_a_selection_have_nothing_to_copy() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "init");
+        let mut app = App::new(r.git.clone());
+        app.set_tab(Tab::Branches);
+        app.exec(Action::BranchFilter("no such branch".into()));
+        draw(&mut app, 120, 24);
+        assert!(app.hits.find(Hit::CopyHash).is_none());
     }
 
     #[test]

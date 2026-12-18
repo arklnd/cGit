@@ -8,13 +8,13 @@ use ratatui::widgets::{ListItem, Paragraph};
 use crate::action::{Action, GitCmd, switch_cmd};
 use crate::app::App;
 use crate::git::{Branch, BranchKind};
-use crate::hits::Pane;
+use crate::hits::{Hit, Pane};
 use crate::listview::{RowList, Scroll, render_rows};
 use crate::panes::{self, Divider};
 use crate::popup::{ConfirmPopup, InputPopup, MenuPopup, Popup};
 use crate::theme;
 use crate::util::{fuzzy_match, truncate, width};
-use crate::views::{move_sel, pane_block, title};
+use crate::views::{copy_commit_hash, copy_hash_chip, move_sel, pane_block, title};
 
 #[derive(Default)]
 pub struct Detail {
@@ -261,9 +261,24 @@ pub fn on_key(app: &mut App, key: KeyEvent) -> bool {
                 },
             )));
         }
+        KeyCode::Char('y') => copy_hash(app),
         _ => return false,
     }
     true
+}
+
+/// Copy the full hash of the commit that the selected branch or tag points at (a click on the
+/// hash or the chip in the details does the same). The short hash on screen is not enough to
+/// paste anywhere that wants the real one, and an annotated tag is followed to its commit.
+pub fn copy_hash(app: &mut App) {
+    let Some(b) = selected_branch(app) else {
+        return;
+    };
+    let rev = format!("{}^{{commit}}", b.full);
+    match app.git.run(["rev-parse", "--verify", rev.as_str()]) {
+        Ok(out) => copy_commit_hash(app, "commit ", out.trim()),
+        Err(e) => app.flash_err(e),
+    }
 }
 
 fn delete(app: &mut App, b: &Branch) {
@@ -454,12 +469,18 @@ fn branch_line(b: &Branch, w: usize) -> Line<'static> {
 }
 
 fn draw_detail(app: &mut App, f: &mut Frame, area: Rect) {
-    let block = pane_block(title("Details", false), false);
+    let heading = title("Details", false);
+    let heading_w = heading.width();
+    let block = pane_block(heading, false);
     let inner = block.inner(area);
     f.render_widget(block, area);
     let Some(b) = selected_branch(app).cloned() else {
         return;
     };
+    copy_hash_chip(f, &mut app.hits, area, heading_w);
+    // the hash on the second line copies too
+    let at = Rect::new(inner.x, inner.y + 1, width(&b.sha) as u16, 1);
+    app.hits.add(at.intersection(inner), Hit::CopyHash);
     let d = &app.branch_view.detail;
 
     let mut lines: Vec<Line> = vec![
@@ -585,6 +606,57 @@ mod tests {
         assert_eq!(app.branches[app.branch_view.items[0]].name, "bugfix");
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.branch_view.items.len() > 1);
+    }
+
+    #[test]
+    fn y_copies_the_full_commit_hash_of_a_branch_or_a_tag() {
+        let (r, mut app) = setup();
+        r.sh(&["switch", "-q", "feature"]);
+        r.commit_file("f.txt", "f\n", "feature work");
+        r.sh(&["switch", "-q", "main"]);
+        r.sh(&["tag", "-a", "v2", "-m", "an annotated tag", "feature"]);
+        app.refresh_all();
+
+        for name in ["feature", "main", "v1", "v2"] {
+            let pos = app
+                .branch_view
+                .items
+                .iter()
+                .position(|&i| app.branches[i].name == name)
+                .unwrap();
+            app.branch_view.selected = pos;
+            let want = r
+                .git
+                .run(["rev-parse", &format!("{name}^{{commit}}")])
+                .unwrap();
+            let want = want.trim();
+            app.flash = None;
+            crate::util::take_copied();
+            app.on_key(press('y'));
+            assert_eq!(
+                crate::util::take_copied().as_deref(),
+                Some(want),
+                "{name}: the full hash of the commit, also for an annotated tag"
+            );
+            let f = app.flash.as_ref().unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(
+                f.text,
+                format!("Copied commit {want} (needs a terminal with OSC 52 support)"),
+                "{name}: the message shows the whole hash"
+            );
+        }
+    }
+
+    #[test]
+    fn y_without_branches_does_nothing() {
+        let (_r, mut app) = setup();
+        app.exec(Action::BranchFilter("no such branch".into()));
+        assert!(app.branch_view.items.is_empty());
+        app.flash = None;
+        crate::util::take_copied();
+        app.on_key(press('y'));
+        assert!(app.flash.is_none());
+        assert_eq!(crate::util::take_copied(), None);
     }
 
     #[test]

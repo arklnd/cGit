@@ -163,9 +163,7 @@ fn run_external(terminal: &mut DefaultTerminal, app: &mut App, ext: External) {
             return;
         }
     };
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "vi".to_string());
+    let editor = util::editor_from_env();
     let (program, args) = util::editor_invocation(&editor, &path, line);
 
     set_mouse(false);

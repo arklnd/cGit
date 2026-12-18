@@ -50,6 +50,11 @@ pub enum Hit {
     Layout,
     /// The unchanged-lines chip (folded / full file) in a diff header.
     Unchanged,
+    /// The commit hash of a details area and the chip beside it: a click copies the full hash.
+    CopyHash,
+    /// One parent hash (by position) on the "Parents" line of the commit details: a click
+    /// copies that parent's full hash.
+    CopyParent(usize),
     /// The dimmed area around a popup.
     Backdrop,
 }

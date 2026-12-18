@@ -146,9 +146,10 @@ pub fn parse_releases(json: &str) -> Result<Vec<Entry>, String> {
 
 /// The newest release of a channel.
 ///
-/// Stable is ordered by version. The pre-releases are ordered by when they were published: the
-/// workflow tags a push after `v0.0.4` as `v0.0.4-pre.10`, which as a version sorts *below*
-/// `v0.0.4` although it is newer code.
+/// Stable is ordered by version. The pre-releases are ordered by when they were published,
+/// because of the older tags: the workflow used to tag a push after `v0.0.4` as `v0.0.4-pre.10`,
+/// which as a version sorts *below* `v0.0.4` although it is newer code. (Pre-releases are now
+/// named after the next version, `v0.0.5-pre.10`, so versions and dates agree.)
 pub fn latest(releases: &[Release], channel: Channel) -> Option<&Release> {
     match channel {
         Channel::Stable => releases
@@ -161,6 +162,24 @@ pub fn latest(releases: &[Release], channel: Channel) -> Option<&Release> {
                 .then_with(|| a.version.cmp(&b.version))
         }),
     }
+}
+
+/// Is `best` the stable release of the number that `current` is a pre-release of?
+///
+/// The workflow used to tag a push made *after* `v0.0.6` as `v0.0.6-pre.19`, which as a version
+/// sorts below `v0.0.6` although it is newer code. (It now names such a build after the next
+/// version, `v0.0.7-pre.19`, which sorts correctly.) When the running build is not in the list
+/// (the list was cached before it was published) its publish date is unknown, and comparing
+/// versions alone would offer the older stable release as an update.
+///
+/// A pre-release made *before* its stable release is also left alone when it is unknown: the
+/// list it is missing from would then have to be older than that release, which is not
+/// possible. The only cost is a missed offer for a build that was withdrawn from GitHub.
+fn is_stable_of_same_number(current: &Version, best: &Release) -> bool {
+    !current.pre.is_empty()
+        && !best.prerelease
+        && (best.version.major, best.version.minor, best.version.patch)
+            == (current.major, current.minor, current.patch)
 }
 
 /// The release to offer to somebody running `current`, if there is a newer one.
@@ -176,11 +195,15 @@ pub fn newer_than<'a>(
     let mine = releases.iter().find(|r| r.version == *current);
     let newer = match (channel, mine) {
         (Channel::Prerelease, Some(mine)) => best.published_at > mine.published_at,
-        (Channel::Prerelease, None) => best.version > *current,
+        (Channel::Prerelease, None) => {
+            best.version > *current && !is_stable_of_same_number(current, best)
+        }
         (Channel::Stable, Some(mine)) => {
             best.version > *current && best.published_at > mine.published_at
         }
-        (Channel::Stable, None) => best.version > *current,
+        (Channel::Stable, None) => {
+            best.version > *current && !is_stable_of_same_number(current, best)
+        }
     };
     (newer && best.version != *current).then_some(best)
 }
@@ -340,7 +363,7 @@ impl UpdateState {
         Some(format!(
             "cGit {} is available · {}",
             r.version,
-            self.source.advice()
+            self.source.advice_for(r)
         ))
     }
 }

@@ -255,6 +255,36 @@ fn each_source_says_how_to_update() {
     );
 }
 
+#[test]
+fn cargo_has_to_be_told_which_pre_release_to_install() {
+    let stable = Release::from_entry(&entry("v0.0.7", false, "2026-12-18T12:00:00Z")).unwrap();
+    let pre = Release::from_entry(&entry("v0.0.8-pre.21", true, "2026-12-19T12:00:00Z")).unwrap();
+    // a full release is what `cargo install cGit` finds on its own
+    assert_eq!(
+        InstallSource::Cargo.advice_for(&stable),
+        InstallSource::Cargo.advice()
+    );
+    // a pre-release is skipped by cargo unless its version is named
+    let advice = InstallSource::Cargo.advice_for(&pre);
+    assert!(
+        advice.contains("cargo binstall cGit@0.0.8-pre.21"),
+        "{advice}"
+    );
+    assert!(
+        advice.contains("cargo install cGit --version 0.0.8-pre.21"),
+        "{advice}"
+    );
+    // the other sources have their own way of saying it
+    assert_eq!(
+        InstallSource::Standalone.advice_for(&pre),
+        InstallSource::Standalone.advice()
+    );
+    assert_eq!(
+        InstallSource::Managed("Scoop".into()).advice_for(&pre),
+        "update it with Scoop"
+    );
+}
+
 // ----------------------------------------------------------------------- cache
 
 #[test]
@@ -440,6 +470,22 @@ mod app {
     }
 
     #[test]
+    fn a_cargo_install_is_told_the_version_of_a_pre_release() {
+        let r = TestRepo::new();
+        let mut app = App::new(r.git.clone());
+        app.update.source = InstallSource::Cargo;
+        app.settings.update_channel = Channel::Prerelease;
+        let list = releases_from_entries(&[entry("v99.0.0-pre.1", true, "2099-01-01T00:00:00Z")]);
+        app.on_update_check(found(list), false);
+        let text = flash(&app).expect("announced").1;
+        assert!(text.contains("cargo binstall cGit@99.0.0-pre.1"), "{text}");
+        assert!(
+            text.contains("cargo install cGit --version 99.0.0-pre.1"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn being_up_to_date_is_only_said_when_asked() {
         let r = TestRepo::new();
         let mut app = App::new(r.git.clone());
@@ -515,4 +561,127 @@ mod app {
         app.check_updates(false);
         assert!(!app.update.checking, "workers are off in tests: no network");
     }
+}
+
+/// What GitHub really listed for this repository after `v0.0.6` was released and the next push
+/// made `v0.0.6-pre.19` (the naming used before pre-releases took the next version).
+fn real_history() -> Vec<Release> {
+    releases_from_entries(&[
+        entry("v0.0.6-pre.19", true, "2026-12-17T18:43:07Z"),
+        entry("v0.0.6", false, "2026-12-17T18:30:36Z"),
+        entry("v0.0.5-pre.17", true, "2026-12-17T18:19:59Z"),
+        entry("v0.0.5-pre.16", true, "2026-12-17T17:54:22Z"),
+        entry("v0.0.4", false, "2026-12-11T09:30:41Z"),
+    ])
+}
+
+fn pick(releases: &[Release], current: &str, channel: Channel) -> Option<String> {
+    newer_than(&Version::parse(current).unwrap(), releases, channel).map(|r| r.tag.clone())
+}
+
+#[test]
+fn a_build_made_after_a_release_is_not_offered_that_release() {
+    let list = real_history();
+    for channel in [Channel::Stable, Channel::Prerelease] {
+        assert_eq!(pick(&list, "0.0.6-pre.19", channel), None, "{channel:?}");
+    }
+    // and the ones before it are still moved forward
+    assert_eq!(
+        pick(&list, "0.0.5-pre.17", Channel::Stable).as_deref(),
+        Some("v0.0.6")
+    );
+    assert_eq!(
+        pick(&list, "0.0.5-pre.17", Channel::Prerelease).as_deref(),
+        Some("v0.0.6-pre.19")
+    );
+}
+
+#[test]
+fn the_same_holds_when_the_list_was_cached_before_the_build_was_published() {
+    // the build is new, the cache is not: v0.0.6-pre.19 is not in it yet
+    let stale: Vec<Release> = real_history()
+        .into_iter()
+        .filter(|r| r.tag != "v0.0.6-pre.19")
+        .collect();
+    for channel in [Channel::Stable, Channel::Prerelease] {
+        assert_eq!(
+            pick(&stale, "0.0.6-pre.19", channel),
+            None,
+            "an older stable release is no update ({channel:?})"
+        );
+    }
+    // a genuinely newer stable release still is one
+    let mut newer = stale.clone();
+    newer.insert(
+        0,
+        Release::from_entry(&entry("v0.0.7", false, "2026-12-18T09:00:00Z")).unwrap(),
+    );
+    assert_eq!(
+        pick(&newer, "0.0.6-pre.19", Channel::Stable).as_deref(),
+        Some("v0.0.7")
+    );
+}
+
+/// After `v0.0.6` the workflow now makes `v0.0.7-pre.N`: above the release it follows and
+/// below the one it leads up to, so plain version order is right.
+fn next_version_history() -> Vec<Release> {
+    releases_from_entries(&[
+        entry("v0.0.7-pre.21", true, "2026-12-18T10:00:00Z"),
+        entry("v0.0.7-pre.20", true, "2026-12-18T09:00:00Z"),
+        entry("v0.0.6", false, "2026-12-17T18:30:36Z"),
+        entry("v0.0.5", false, "2026-12-16T09:00:00Z"),
+    ])
+}
+
+#[test]
+fn pre_releases_of_the_next_version_sort_above_the_release_before_them() {
+    let list = next_version_history();
+    // nobody on a pre-release is offered the older stable release, on either channel
+    assert_eq!(pick(&list, "0.0.7-pre.20", Channel::Stable), None);
+    assert_eq!(
+        pick(&list, "0.0.7-pre.20", Channel::Prerelease).as_deref(),
+        Some("v0.0.7-pre.21"),
+        "the pre-release channel moves on to the newer build"
+    );
+    // 0.0.6 itself: nothing stable is newer, the pre-release channel gets the newest build
+    assert_eq!(pick(&list, "0.0.6", Channel::Stable), None);
+    assert_eq!(
+        pick(&list, "0.0.6", Channel::Prerelease).as_deref(),
+        Some("v0.0.7-pre.21")
+    );
+    assert_eq!(pick(&list, "0.0.7-pre.21", Channel::Prerelease), None);
+    // unknown to the list changes nothing: it is plain version order
+    let without: Vec<Release> = list
+        .iter()
+        .filter(|r| r.tag != "v0.0.7-pre.20")
+        .cloned()
+        .collect();
+    assert_eq!(pick(&without, "0.0.7-pre.20", Channel::Stable), None);
+    assert_eq!(
+        pick(&without, "0.0.7-pre.20", Channel::Prerelease).as_deref(),
+        Some("v0.0.7-pre.21")
+    );
+}
+
+#[test]
+fn the_release_of_the_number_a_pre_release_leads_up_to_is_an_update() {
+    let mut list = next_version_history();
+    list.insert(
+        0,
+        Release::from_entry(&entry("v0.0.7", false, "2026-12-18T12:00:00Z")).unwrap(),
+    );
+    for current in ["0.0.7-pre.20", "0.0.7-pre.21"] {
+        for channel in [Channel::Stable, Channel::Prerelease] {
+            assert_eq!(
+                pick(&list, current, channel).as_deref(),
+                Some("v0.0.7"),
+                "{current} on {channel:?}"
+            );
+        }
+    }
+    assert_eq!(
+        pick(&list, "0.0.6", Channel::Stable).as_deref(),
+        Some("v0.0.7")
+    );
+    assert_eq!(pick(&list, "0.0.7", Channel::Prerelease), None);
 }

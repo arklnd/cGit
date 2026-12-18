@@ -40,7 +40,11 @@ cGit --update --channel pre-release    # also consider the builds made for every
   put there, and tells you what to run instead; `CGIT_INSTALL_SOURCE=standalone|cargo|<name>`
   overrides how that is worked out.
 * **Stable** (the default) means the releases made when the version in `Cargo.toml` changes;
-  **pre-release** also includes the builds made for every other push to master. Choose in
+  **pre-release** also includes the builds made for every other push to master, versioned as
+  pre-releases of the next number (`0.0.7-pre.20` after `0.0.6`). Those go to crates.io as well,
+  where cargo never picks them by itself: `cargo install cGit` stays on the last full release, and
+  a pre-release has to be asked for by its version (`cargo install cGit --version 0.0.7-pre.20`
+  or `cargo binstall cGit@0.0.7-pre.20`), which is what cGit tells a cargo-installed copy. Choose in
   *Settings → Updates* (`update_channel` in `settings.conf`) or per run with `--channel`.
 * **Opting out:** *Settings → Updates → Check for updates* (`update_check = false`), or
   `CGIT_NO_UPDATE_CHECK=1`; the automatic check is also skipped when `CI` is set. All it sends is an
@@ -240,10 +244,15 @@ identity settings and keeps your commit message for when you are back.
   (`ring` compiles a little C and assembly, so building needs a C compiler). The list of releases
   is cached next to `settings.conf` (`update-check.json`, or in your cache folder when there is no
   config folder), so most starts need no network at all.
-  Pre-releases are ordered by publish date rather than version: the workflow tags a push made after
-  `v0.0.4` as `v0.0.4-pre.10`, which as a version sorts *below* `v0.0.4` although it is newer code.
-  Nothing published before the build you are running is ever offered, so a pre-release is never
-  "updated" to an older stable release.
+  **Versions of pre-releases:** a push that does not change the version in `Cargo.toml` is a
+  pre-release of the *next* version: after `v0.0.6` the next push is `v0.0.7-pre.N` (N is the
+  workflow's run number). That sorts above `v0.0.6` and below `v0.0.7`, so plain version order is
+  right, for the GitHub releases and for crates.io alike: `0.0.6 < 0.0.7-pre.20 < 0.0.7`. (Naming it `0.0.6-pre.N` would put newer code *below* the
+  release it follows, and a comparison would call that release an update.)
+  Tags made before this scheme (`v0.0.6-pre.19`, published after `v0.0.6`) are still around, so the
+  pre-release channel is ordered by publish date, nothing published before the build you are
+  running is ever offered, and a pre-release the cached list does not know yet is never offered the
+  stable release of its own number. A pre-release is never "updated" to an older stable release.
 * **Backend is the `git` CLI**, not libgit2. Everything behaves exactly like your terminal git
   (hooks, config, credential helpers) and there is no C library to build. Output is parsed from
   stable formats (`status --porcelain=v2 -z`, `for-each-ref`, `log --graph`).

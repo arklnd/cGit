@@ -128,7 +128,7 @@ pub fn run_with(
             out,
             "cGit {} is available (this is {current}): {}\n{}",
             release.version,
-            ctx.source.advice(),
+            ctx.source.advice_for(release),
             release.url()
         );
         return 0;
@@ -139,7 +139,7 @@ pub fn run_with(
             "cGit {} is available. This copy was installed with {}, so it is not replaced from here: {}.",
             release.version,
             ctx.source.describe(),
-            ctx.source.advice()
+            ctx.source.advice_for(release)
         );
         return 1;
     }

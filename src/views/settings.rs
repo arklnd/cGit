@@ -1235,7 +1235,7 @@ fn draw_details(app: &App, f: &mut Frame, area: Rect) {
                         format!("cGit {} is available.", r.version),
                         Style::new().fg(theme::WARN).add_modifier(Modifier::BOLD),
                     ));
-                    lines.push(Line::raw(format!("To get it: {}", u.source.advice())));
+                    lines.push(Line::raw(format!("To get it: {}", u.source.advice_for(r))));
                     lines.push(kv("Release", r.url()));
                 }
                 None if !u.releases.is_empty() => lines.push(Line::styled(

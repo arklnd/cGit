@@ -61,7 +61,17 @@ jobs:
           fi
 
           if [ "$prerelease" = "true" ]; then
-            version="$version-pre.$RUN_NUMBER"
+            # A pre-release is code that is newer than the last release, so its version has to
+            # sort above that release and below the next one: after 0.0.6 comes 0.0.7-pre.N.
+            # Naming it 0.0.6-pre.N would sort it *below* 0.0.6, and anything that compares
+            # versions (cGit's updater, cargo, semver tooling) would call 0.0.6 an update.
+            base="${version%%[-+]*}"
+            if [[ ! "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Cannot make a pre-release version from '$version' (expected MAJOR.MINOR.PATCH)"
+              exit 1
+            fi
+            IFS=. read -r major minor patch <<< "$base"
+            version="$major.$minor.$((patch + 1))-pre.$RUN_NUMBER"
           fi
           tag="v$version"
           if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
@@ -158,9 +168,11 @@ jobs:
   publish-crate:
     name: Publish to crates.io
     needs: [version, release]
-    # A pre-release is made for every push to master: only full releases go to crates.io,
-    # where `cargo install cGit` and `cargo binstall cGit` pick them up.
-    if: needs.version.outputs.prerelease == 'false'
+    # Every push to master gets a version, a full release or a pre-release (0.0.7-pre.N), and both
+    # go to crates.io, so `cargo install` users can follow either. Cargo never picks a
+    # pre-release by itself: `cargo install cGit` and `cargo binstall cGit` keep installing the
+    # last full release, and a pre-release has to be asked for by its version:
+    #   cargo install cGit --version 0.0.7-pre.20     (or: cargo binstall cGit@0.0.7-pre.20)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -168,11 +180,36 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Publish
+        shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
             echo "::warning::CARGO_REGISTRY_TOKEN is not set; skipping the crates.io release"
             exit 0
           fi
-          cargo publish --locked
+
+          flags=(--locked)
+          if [ "$PRERELEASE" = "true" ]; then
+            # Cargo.toml still has the number of the last release. The crate gets the version of
+            # the pre-release (the same as its GitHub release, which `cargo binstall` downloads),
+            # and the lock file follows: `--workspace` changes nothing but cGit's own entry.
+            awk -v v="$VERSION" '
+              /^\[/ { in_pkg = ($0 == "[package]") }
+              in_pkg && !done && /^version[[:space:]]*=/ { print "version = \"" v "\""; done = 1; next }
+              { print }
+            ' Cargo.toml > Cargo.toml.new
+            mv Cargo.toml.new Cargo.toml
+            cargo update --workspace
+            flags+=(--allow-dirty)
+          fi
+
+          crate_version=$(awk -F'"' '/^\[/{in_pkg=($0=="[package]")} in_pkg && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+          if [ "$crate_version" != "$VERSION" ]; then
+            echo "::error::The crate is $crate_version but the release is $VERSION"
+            exit 1
+          fi
+          echo "Publishing cGit $VERSION to crates.io"
+          cargo publish "${flags[@]}"

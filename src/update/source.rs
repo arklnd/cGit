@@ -1,5 +1,7 @@
 //! How this copy of cGit got onto the machine, which decides who may update it.
 
+use super::Release;
+
 /// A copy that was unpacked from a release archive may replace itself. One that belongs to a
 /// package manager must be updated with it: replacing the file behind the manager's back leaves
 /// it with a wrong idea of what is installed (and the file may not even be writable).
@@ -96,6 +98,18 @@ impl InstallSource {
                 "run `cargo binstall cGit` (or `cargo install cGit`)".to_string()
             }
             InstallSource::Managed(name) => format!("update it with {name}"),
+        }
+    }
+
+    /// The way to get `release`. Cargo never picks a pre-release by itself (`cargo install cGit`
+    /// installs the last full release), so for one the version has to be named.
+    pub fn advice_for(&self, release: &Release) -> String {
+        match self {
+            InstallSource::Cargo if release.prerelease => format!(
+                "run `cargo binstall cGit@{v}` (or `cargo install cGit --version {v}`)",
+                v = release.version
+            ),
+            other => other.advice(),
         }
     }
 }

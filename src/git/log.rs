@@ -36,6 +36,49 @@ impl Git {
         }
         Ok(parse_log(&out.stdout, remotes))
     }
+
+    /// Where the newest commit whose hash starts with each of `prefixes` sits in [`Git::log`] for
+    /// the same scope (0 = the newest commit), in the order given; `None` for a prefix the scope
+    /// has no commit for. One pass over the history serves all of them.
+    pub fn locate_all<P: AsRef<str>>(
+        &self,
+        scope: &LogScope,
+        prefixes: &[P],
+    ) -> Result<Vec<Option<usize>>> {
+        let mut found = vec![None; prefixes.len()];
+        if prefixes.is_empty() {
+            return Ok(found);
+        }
+        let mut args = vec!["rev-list", "--topo-order"];
+        match scope {
+            LogScope::All => {
+                args.push("--exclude=refs/stash");
+                args.push("--all");
+            }
+            LogScope::Head => args.push("HEAD"),
+        }
+        let out = self.exec(args, None, false)?;
+        if !out.success {
+            let msg = out.message();
+            if msg.contains("does not have any commits") || msg.contains("unknown revision") {
+                return Ok(found);
+            }
+            anyhow::bail!("{msg}");
+        }
+        let mut left = prefixes.len();
+        for (i, hash) in out.stdout.lines().enumerate() {
+            for (slot, p) in found.iter_mut().zip(prefixes) {
+                if slot.is_none() && hash.starts_with(p.as_ref()) {
+                    *slot = Some(i);
+                    left -= 1;
+                }
+            }
+            if left == 0 {
+                break;
+            }
+        }
+        Ok(found)
+    }
 }
 
 pub fn parse_log(raw: &str, remotes: &[String]) -> Vec<Commit> {
@@ -152,5 +195,57 @@ mod tests {
         let r = TestRepo::new();
         assert!(r.git.log(&LogScope::All, 10, &[]).unwrap().is_empty());
         assert!(r.git.log(&LogScope::Head, 10, &[]).unwrap().is_empty());
+        assert_eq!(r.git.locate_all(&LogScope::All, &["abcd"]).unwrap(), [None]);
+        assert_eq!(
+            r.git.locate_all(&LogScope::Head, &["abcd"]).unwrap(),
+            [None]
+        );
+    }
+
+    #[test]
+    fn locate_gives_the_position_in_the_log() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "one");
+        r.commit_file("a.txt", "2\n", "two");
+        r.commit_file("a.txt", "3\n", "three");
+        let log = r.git.log(&LogScope::All, 10, &[]).unwrap();
+        for (i, c) in log.iter().enumerate() {
+            let all = LogScope::All;
+            assert_eq!(r.git.locate_all(&all, &[&c.hash]).unwrap(), [Some(i)]);
+            assert_eq!(r.git.locate_all(&all, &[c.short()]).unwrap(), [Some(i)]);
+        }
+        assert_eq!(
+            r.git.locate_all(&LogScope::All, &["0000000"]).unwrap(),
+            [None]
+        );
+    }
+
+    #[test]
+    fn locate_several_prefixes_in_one_go_keeps_their_order() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "one");
+        r.commit_file("a.txt", "2\n", "two");
+        r.commit_file("a.txt", "3\n", "three");
+        let log = r.git.log(&LogScope::All, 10, &[]).unwrap();
+        let asked = [log[2].short(), "0000000", log[0].short(), log[1].short()];
+        assert_eq!(
+            r.git.locate_all(&LogScope::All, &asked).unwrap(),
+            [Some(2), None, Some(0), Some(1)]
+        );
+        let none: [&str; 0] = [];
+        assert!(r.git.locate_all(&LogScope::All, &none).unwrap().is_empty());
+    }
+
+    #[test]
+    fn locate_respects_the_scope() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "base");
+        r.sh(&["switch", "-q", "-c", "side"]);
+        r.commit_file("s.txt", "s\n", "side only");
+        r.sh(&["switch", "-q", "main"]);
+        let side = r.git.log(&LogScope::All, 10, &[]).unwrap()[0].hash.clone();
+        let (all, head) = (LogScope::All, LogScope::Head);
+        assert_eq!(r.git.locate_all(&all, &[&side]).unwrap(), [Some(0)]);
+        assert_eq!(r.git.locate_all(&head, &[&side]).unwrap(), [None]);
     }
 }

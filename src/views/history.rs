@@ -75,6 +75,8 @@ pub struct State {
     pub focus: Focus,
     pub zoom: bool,
     pub search: String,
+    /// A search by hash is looking for a commit that is not loaded yet.
+    pub searching: bool,
 
     pub want: Option<Want>,
     pub inflight: HashSet<String>,
@@ -354,7 +356,7 @@ pub fn on_log(app: &mut App, scope: LogScope, limit: usize, rows: Result<Vec<Com
 
 /// Is there anything left to wait for?
 pub fn busy(st: &State) -> bool {
-    st.want.is_some() || !st.inflight.is_empty() || st.loading_more
+    st.want.is_some() || !st.inflight.is_empty() || st.loading_more || st.searching
 }
 
 /// Load the next page of history when the selection or the viewport gets close to the end.
@@ -383,37 +385,203 @@ pub fn maybe_load_more(app: &mut App) {
 }
 
 pub fn search(app: &mut App, query: String) {
-    app.history.search = query;
-    find(app, 1, true);
+    app.history.search = query.clone();
+    app.history.searching = false;
+    if query.is_empty() {
+        return;
+    }
+    let hashes = hash_queries(&query).unwrap_or_default();
+    let found = find_loaded(app, 1, true);
+    // Hashes with no commit among the loaded ones may still belong to an older commit. A single
+    // hash only goes looking when nothing else matched; with several, every one is looked for.
+    let missing = unloaded(&app.history.commits, &hashes);
+    if !missing.is_empty() && !app.history.exhausted && (hashes.len() > 1 || !found) {
+        search_hash(app, query, missing, !found);
+        return;
+    }
+    report(app, &query, hashes.len(), &missing, found);
 }
 
+/// The query as one or more (partial) commit hashes, separated by spaces or commas: each is four
+/// to forty hex digits, like git accepts. `None` when it is anything else, i.e. plain text.
+fn hash_queries(q: &str) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for part in q
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|p| !p.is_empty())
+    {
+        if !(4..=40).contains(&part.len()) || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let hash = part.to_ascii_lowercase();
+        if !out.contains(&hash) {
+            out.push(hash);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn has_hash(c: &Commit, hashes: &[String]) -> bool {
+    hashes.iter().any(|h| c.hash.starts_with(h.as_str()))
+}
+
+/// The hashes that none of `commits` starts with.
+fn unloaded(commits: &[Commit], hashes: &[String]) -> Vec<String> {
+    hashes
+        .iter()
+        .filter(|h| !commits.iter().any(|c| c.hash.starts_with(h.as_str())))
+        .cloned()
+        .collect()
+}
+
+/// `q` is lowercase.
 fn matches(c: &Commit, q: &str) -> bool {
-    let q = q.to_lowercase();
-    c.subject.to_lowercase().contains(&q)
-        || c.author.to_lowercase().contains(&q)
-        || c.hash.starts_with(&q)
-        || c.refs.iter().any(|r| r.name.to_lowercase().contains(&q))
+    c.subject.to_lowercase().contains(q)
+        || c.author.to_lowercase().contains(q)
+        || c.hash.starts_with(q)
+        || c.refs.iter().any(|r| r.name.to_lowercase().contains(q))
 }
 
-fn find(app: &mut App, dir: isize, include_current: bool) {
-    let q = app.history.search.clone();
-    if q.is_empty() {
-        return;
-    }
+/// Jump to the next (`dir` = 1) or previous (-1) commit that satisfies `pred`, wrapping around.
+fn scan(app: &mut App, dir: isize, include_current: bool, pred: impl Fn(&Commit) -> bool) -> bool {
     let n = app.history.commits.len() as isize;
-    if n == 0 {
-        return;
-    }
     let start = app.history.selected as isize;
     for step in 0..n {
         let off = if include_current { step } else { step + 1 };
         let i = (start + dir * off).rem_euclid(n) as usize;
-        if app.history.commits.get(i).is_some_and(|c| matches(c, &q)) {
+        if app.history.commits.get(i).is_some_and(&pred) {
             app.history.selected = i;
-            return;
+            return true;
         }
     }
-    app.flash_info(format!("No commit matches '{q}'"));
+    false
+}
+
+/// Jump to the next (`dir` = 1) or previous (-1) match among the loaded commits. Several hashes
+/// match by hash only; if none of them is a commit it is searched as text, so words that happen
+/// to look like hashes ("dead beef") still work.
+fn find_loaded(app: &mut App, dir: isize, include_current: bool) -> bool {
+    let q = app.history.search.trim().to_lowercase();
+    if q.is_empty() {
+        return false;
+    }
+    if let Some(hashes) = hash_queries(&q).filter(|h| h.len() > 1)
+        && scan(app, dir, include_current, |c| has_hash(c, &hashes))
+    {
+        return true;
+    }
+    scan(app, dir, include_current, |c| matches(c, &q))
+}
+
+fn find(app: &mut App, dir: isize, include_current: bool) {
+    if app.history.search.is_empty() {
+        return;
+    }
+    if !find_loaded(app, dir, include_current) {
+        let q = &app.history.search;
+        app.flash_info(format!("No commit matches '{q}'"));
+    }
+}
+
+/// Say what a hash search came to. `total` hashes were asked for, `not_found` of them are no
+/// commit of this scope, and `found` tells whether anything matched at all.
+fn report(app: &mut App, query: &str, total: usize, not_found: &[String], found: bool) {
+    if !found {
+        app.flash_info(format!("No commit matches '{query}'"));
+    } else if total > 1 && !not_found.is_empty() && not_found.len() < total {
+        app.flash_info(format!(
+            "Found {} of {total} hashes (not found: {})",
+            total - not_found.len(),
+            not_found.join(", ")
+        ));
+    }
+}
+
+/// What looking for old commits by hash came back with.
+pub struct Located {
+    /// The log fetched far enough to include every hash that was found, as `(limit, rows)`;
+    /// `None` when none was.
+    pub log: Option<(usize, Vec<Commit>)>,
+    /// The hashes that are not a commit of this scope.
+    pub not_found: Vec<String>,
+}
+
+/// Fetch the log far enough to include the commits with these hashes (plus a page of margin so
+/// the jump does not immediately page in more).
+fn fetch_through(
+    git: &Git,
+    scope: &LogScope,
+    prefixes: &[String],
+    remotes: &[String],
+) -> Result<Located, String> {
+    let positions = git.locate_all(scope, prefixes).map_err(|e| e.to_string())?;
+    let not_found = prefixes
+        .iter()
+        .zip(&positions)
+        .filter(|(_, at)| at.is_none())
+        .map(|(p, _)| p.clone())
+        .collect();
+    let Some(deepest) = positions.iter().flatten().max() else {
+        return Ok(Located {
+            log: None,
+            not_found,
+        });
+    };
+    let limit = (deepest + 1).div_ceil(PAGE) * PAGE + PAGE;
+    let rows = git.log(scope, limit, remotes).map_err(|e| e.to_string())?;
+    Ok(Located {
+        log: Some((limit, rows)),
+        not_found,
+    })
+}
+
+/// Look for the commits with these hashes in the background (inline when jobs are off).
+fn search_hash(app: &mut App, query: String, prefixes: Vec<String>, jump: bool) {
+    let scope = app.history.scope.clone();
+    if app.jobs.enabled {
+        app.history.searching = true;
+        let (git, tx, remotes) = (app.git.clone(), app.jobs.tx.clone(), app.remotes.clone());
+        thread::spawn(move || {
+            let found = fetch_through(&git, &scope, &prefixes, &remotes);
+            let _ = tx.send(JobResult::HashSearch {
+                scope,
+                query,
+                jump,
+                found,
+            });
+        });
+    } else {
+        let found = fetch_through(&app.git, &scope, &prefixes, &app.remotes);
+        on_hash_search(app, scope, query, jump, found);
+    }
+}
+
+pub fn on_hash_search(
+    app: &mut App,
+    scope: LogScope,
+    query: String,
+    jump: bool,
+    found: Result<Located, String>,
+) {
+    if scope != app.history.scope || app.history.search != query {
+        return; // the scope was toggled or another search started meanwhile
+    }
+    app.history.searching = false;
+    let located = match found {
+        Ok(l) => l,
+        Err(e) => return app.flash_err(e),
+    };
+    let hashes = hash_queries(&query).unwrap_or_default();
+    let any = located.log.is_some();
+    if let Some((limit, rows)) = located.log {
+        app.history.loading_more = false;
+        app.history.limit = limit;
+        apply_rows(app, rows, limit);
+        if jump {
+            scan(app, 1, true, |c| has_hash(c, &hashes));
+        }
+    }
+    report(app, &query, hashes.len(), &located.not_found, any || !jump);
 }
 
 fn move_commit(app: &mut App, delta: isize) {
@@ -474,7 +642,7 @@ fn graph_key(app: &mut App, key: KeyEvent) -> bool {
             app.popup = Some(Popup::Input(
                 InputPopup::new(
                     "Search commits",
-                    "Matches subject, author, hash or ref name (n / N to repeat)",
+                    "Matches subject, author, ref or commit hash(es) (n / N to repeat)",
                     &initial,
                     Action::HistorySearch,
                 )
@@ -611,6 +779,7 @@ fn toggle_scope(app: &mut App) -> bool {
     app.history.selected = 0;
     app.history.limit = PAGE;
     app.history.loading_more = false;
+    app.history.searching = false;
     reload(app);
     let msg = match app.history.scope {
         LogScope::All => "Showing all branches",
@@ -772,7 +941,13 @@ fn draw_graph(st: &mut State, hits: &mut Hits, f: &mut Frame, area: Rect) {
         LogScope::Head => "current branch",
     };
     let more = if st.exhausted { "" } else { "+" };
-    let loading = if st.loading_more { " loading…" } else { "" };
+    let loading = if st.searching {
+        " searching…"
+    } else if st.loading_more {
+        " loading…"
+    } else {
+        ""
+    };
     let mut block = pane_block(title(format!("History · {scope}"), focused), focused).title_bottom(
         Line::styled(
             format!(
@@ -1105,6 +1280,394 @@ mod tests {
         assert_eq!(
             selected_commit(&app.history).unwrap().subject,
             "first commit"
+        );
+    }
+
+    // ---- search by hash -------------------------------------------------------------
+
+    fn hash_of(r: &TestRepo, rev: &str) -> String {
+        r.git.run(["rev-parse", rev]).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn hash_queries_are_four_to_forty_hex_digits_separated_by_spaces_or_commas() {
+        let one = |q: &str| hash_queries(q);
+        assert_eq!(one("abcd"), Some(vec!["abcd".to_string()]));
+        assert_eq!(one(" ABCDEF1 "), Some(vec!["abcdef1".to_string()]));
+        assert_eq!(one(&"a".repeat(40)), Some(vec!["a".repeat(40)]));
+        assert_eq!(one("abc"), None, "too short to mean a hash");
+        assert_eq!(one(&"a".repeat(41)), None);
+        assert_eq!(one("fix bug"), None);
+        assert_eq!(one("abcg"), None);
+        assert_eq!(one(""), None);
+        assert_eq!(one(" , "), None);
+
+        let three = Some(vec!["abcd".into(), "ef01".into(), "2345".into()]);
+        assert_eq!(one("abcd ef01 2345"), three);
+        assert_eq!(one("abcd,ef01,2345"), three);
+        assert_eq!(one("  abcd ,ef01,  2345,"), three);
+        assert_eq!(one("ABCD\tef01\n2345"), three);
+        assert_eq!(one("abcd ABCD abcd"), Some(vec!["abcd".to_string()]));
+        assert_eq!(one("abcd ef01 fix"), None, "one word makes it text");
+        assert_eq!(one("abcd ef0"), None, "so does one that is too short");
+    }
+
+    #[test]
+    fn search_by_short_and_full_hash_selects_that_commit() {
+        let (r, mut app) = repo_with_history();
+        app.set_tab(crate::app::Tab::History);
+        let feature = hash_of(&r, "main^2"); // "feature work"
+        let want = app
+            .history
+            .commits
+            .iter()
+            .position(|c| c.hash == feature)
+            .unwrap();
+        assert_ne!(want, 0);
+
+        for q in [
+            feature[..7].to_string(),
+            feature.clone(),
+            feature.to_uppercase(),
+        ] {
+            app.history.selected = 0;
+            app.exec(Action::HistorySearch(q.clone()));
+            assert_eq!(app.history.selected, want, "searching for {q}");
+        }
+
+        app.history.selected = 0;
+        app.exec(Action::HistorySearch(format!("  {}  ", &feature[..10])));
+        assert_eq!(app.history.selected, want, "surrounding spaces are ignored");
+    }
+
+    #[test]
+    fn search_by_hash_finds_commits_that_are_not_loaded_yet() {
+        let r = TestRepo::with_commits(PAGE * 2 + 50);
+        let oldest = hash_of(&r, "HEAD~649");
+        let mut app = App::new(r.git.clone());
+        app.set_tab(crate::app::Tab::History);
+        assert_eq!(
+            app.history.commits.len(),
+            PAGE,
+            "only the first page is loaded"
+        );
+        assert!(
+            !app.history.commits.iter().any(|c| c.hash == oldest),
+            "the commit is beyond what is loaded"
+        );
+
+        app.exec(Action::HistorySearch(oldest[..8].to_string()));
+        let c = selected_commit(&app.history).unwrap();
+        assert_eq!(c.hash, oldest);
+        assert!(app.history.commits.len() > PAGE * 2);
+        assert!(app.history.limit > PAGE * 2);
+        assert!(!app.history.searching);
+        assert!(
+            app.flash.is_none(),
+            "no 'no match' message: {:?}",
+            app.flash.as_ref().map(|f| &f.text)
+        );
+    }
+
+    #[test]
+    fn search_by_hash_in_the_background_keeps_the_ui_responsive() {
+        let r = TestRepo::with_commits(PAGE + 100);
+        let oldest = hash_of(&r, "HEAD~399");
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.set_tab(crate::app::Tab::History);
+        settle(&mut app);
+        assert_eq!(app.history.commits.len(), PAGE);
+
+        app.exec(Action::HistorySearch(oldest.clone()));
+        assert!(app.history.searching, "the lookup runs in the background");
+        assert!(app.busy());
+        assert_eq!(app.history.selected, 0, "nothing moved yet");
+        assert!(render(&mut app, 140, 30).contains("searching…"));
+
+        settle(&mut app);
+        assert!(!app.history.searching);
+        assert_eq!(selected_commit(&app.history).unwrap().hash, oldest);
+        assert!(!render(&mut app, 140, 30).contains("searching…"));
+        assert!(app.history.detail.is_some(), "its details load as usual");
+    }
+
+    #[test]
+    fn search_by_an_unknown_hash_says_so_and_stays_put() {
+        let r = TestRepo::with_commits(PAGE + 20);
+        let mut app = App::new(r.git.clone());
+        app.set_tab(crate::app::Tab::History);
+        app.history.selected = 5;
+
+        app.exec(Action::HistorySearch("0000000".into()));
+        assert_eq!(app.history.selected, 5);
+        assert!(!app.history.searching);
+        let f = app.flash.as_ref().expect("a message");
+        assert!(f.text.contains("No commit matches '0000000'"), "{}", f.text);
+        assert_eq!(app.history.commits.len(), PAGE, "nothing extra was loaded");
+    }
+
+    #[test]
+    fn short_queries_never_trigger_a_deep_search() {
+        let r = TestRepo::with_commits(PAGE + 20);
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.set_tab(crate::app::Tab::History);
+        settle(&mut app);
+        app.exec(Action::HistorySearch("zzz".into()));
+        assert!(!app.history.searching);
+        let oldest = app.history.commits.last().unwrap().hash.clone();
+        app.exec(Action::HistorySearch(oldest[..3].to_string()));
+        assert!(
+            !app.history.searching,
+            "three digits are not treated as a hash"
+        );
+    }
+
+    #[test]
+    fn hash_search_only_looks_at_the_scope_shown() {
+        let r = TestRepo::with_commits(PAGE + 20);
+        r.sh(&["switch", "-q", "-c", "side", "HEAD~310"]);
+        r.sh(&["commit", "-q", "--allow-empty", "-m", "side only"]);
+        let side = hash_of(&r, "HEAD");
+        r.sh(&["switch", "-q", "main"]);
+
+        let mut app = App::new(r.git.clone());
+        app.set_tab(crate::app::Tab::History);
+        app.on_key(press('a'));
+        assert_eq!(app.history.scope, LogScope::Head);
+        app.exec(Action::HistorySearch(side[..8].to_string()));
+        let f = app.flash.as_ref().expect("a message");
+        assert!(f.text.contains("No commit matches"), "{}", f.text);
+
+        app.on_key(press('a'));
+        assert_eq!(app.history.scope, LogScope::All);
+        app.exec(Action::HistorySearch(side[..8].to_string()));
+        assert_eq!(selected_commit(&app.history).unwrap().hash, side);
+    }
+
+    #[test]
+    fn a_hash_search_is_dropped_when_the_scope_changes_meanwhile() {
+        let r = TestRepo::with_commits(PAGE + 100);
+        let oldest = hash_of(&r, "HEAD~399");
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.set_tab(crate::app::Tab::History);
+        settle(&mut app);
+
+        app.exec(Action::HistorySearch(oldest.clone()));
+        assert!(app.history.searching);
+        app.on_key(press('a'));
+        assert!(!app.history.searching, "switching scope cancels the wait");
+        settle(&mut app);
+        assert_eq!(app.history.selected, 0);
+        assert_eq!(
+            app.history.commits.len(),
+            PAGE,
+            "the late answer was ignored"
+        );
+    }
+
+    #[test]
+    fn a_text_search_still_wins_when_it_matches_something_loaded() {
+        let (_r, mut app) = repo_with_history();
+        app.set_tab(crate::app::Tab::History);
+        app.exec(Action::HistorySearch("feature".into()));
+        assert!(
+            selected_commit(&app.history)
+                .unwrap()
+                .subject
+                .contains("feature")
+        );
+    }
+
+    // ---- search by several hashes ---------------------------------------------------
+
+    #[test]
+    fn several_hashes_are_stepped_through_with_n_and_big_n() {
+        let (r, mut app) = repo_with_history();
+        app.set_tab(crate::app::Tab::History);
+        let feature = hash_of(&r, "main^2");
+        let first = hash_of(&r, "main^1^");
+        let pos = |app: &App, h: &str| app.history.commits.iter().position(|c| c.hash == h);
+        let (a, b) = (pos(&app, &feature).unwrap(), pos(&app, &first).unwrap());
+        let (lo, hi) = (a.min(b), a.max(b));
+
+        for sep in [" ", ",", ", "] {
+            app.history.selected = 0;
+            let q = [&feature[..7], &first[..7]].join(sep);
+            app.exec(Action::HistorySearch(q));
+            assert_eq!(app.history.selected, lo, "the first match from the top");
+            app.on_key(press('n'));
+            assert_eq!(app.history.selected, hi);
+            app.on_key(press('n'));
+            assert_eq!(app.history.selected, lo, "n wraps around");
+            app.on_key(press('N'));
+            assert_eq!(app.history.selected, hi, "N goes back");
+            assert!(app.flash.is_none(), "all of them were found");
+        }
+    }
+
+    #[test]
+    fn several_hashes_beyond_the_first_page_are_all_reachable() {
+        let r = TestRepo::with_commits(PAGE * 2 + 50);
+        let deep = hash_of(&r, "HEAD~600");
+        let deeper = hash_of(&r, "HEAD~649");
+        let mut app = App::new(r.git.clone());
+        app.set_tab(crate::app::Tab::History);
+        assert_eq!(app.history.commits.len(), PAGE);
+
+        app.exec(Action::HistorySearch(format!(
+            "{},{}",
+            &deeper[..8],
+            &deep[..8]
+        )));
+        assert_eq!(selected_commit(&app.history).unwrap().hash, deep);
+        assert!(app.history.commits.len() > 649);
+        app.on_key(press('n'));
+        assert_eq!(selected_commit(&app.history).unwrap().hash, deeper);
+        app.on_key(press('n'));
+        assert_eq!(selected_commit(&app.history).unwrap().hash, deep);
+        assert!(app.flash.is_none());
+    }
+
+    #[test]
+    fn several_old_hashes_in_the_background_select_the_newest_one() {
+        let r = TestRepo::with_commits(PAGE + 100);
+        let (older, newer) = (hash_of(&r, "HEAD~399"), hash_of(&r, "HEAD~350"));
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.set_tab(crate::app::Tab::History);
+        settle(&mut app);
+
+        app.exec(Action::HistorySearch(format!(
+            "{} {}",
+            &older[..8],
+            &newer[..8]
+        )));
+        assert!(app.history.searching);
+        assert_eq!(app.history.selected, 0, "nothing was loaded to jump to yet");
+        settle(&mut app);
+        assert_eq!(selected_commit(&app.history).unwrap().hash, newer);
+        app.on_key(press('n'));
+        assert_eq!(selected_commit(&app.history).unwrap().hash, older);
+    }
+
+    #[test]
+    fn a_loaded_hash_is_selected_at_once_while_an_old_one_is_fetched() {
+        let r = TestRepo::with_commits(PAGE + 100);
+        let (near, far) = (hash_of(&r, "HEAD~5"), hash_of(&r, "HEAD~399"));
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.set_tab(crate::app::Tab::History);
+        settle(&mut app);
+
+        app.exec(Action::HistorySearch(format!(
+            "{} {}",
+            &near[..8],
+            &far[..8]
+        )));
+        assert_eq!(
+            app.history.selected, 5,
+            "no waiting for the one that is loaded"
+        );
+        assert!(app.history.searching, "the other is still being looked for");
+        assert!(render(&mut app, 140, 30).contains("searching…"));
+
+        settle(&mut app);
+        assert_eq!(
+            app.history.selected, 5,
+            "you are not pulled away from the match"
+        );
+        assert_eq!(app.history.commits.len(), PAGE + 100);
+        app.on_key(press('n'));
+        assert_eq!(selected_commit(&app.history).unwrap().hash, far);
+        app.on_key(press('n'));
+        assert_eq!(selected_commit(&app.history).unwrap().hash, near);
+    }
+
+    #[test]
+    fn hashes_that_are_not_commits_are_named() {
+        // everything is loaded
+        let (r, mut app) = repo_with_history();
+        app.set_tab(crate::app::Tab::History);
+        let first = hash_of(&r, "main^1^");
+        app.exec(Action::HistorySearch(format!("0000000 {}", &first[..7])));
+        assert_eq!(selected_commit(&app.history).unwrap().hash, first);
+        let f = app.flash.as_ref().expect("a message");
+        assert_eq!(f.text, "Found 1 of 2 hashes (not found: 0000000)");
+
+        // older commits could still be fetched, so the lookup runs and then names the rest
+        let r = TestRepo::with_commits(PAGE + 20);
+        let near = hash_of(&r, "HEAD~5");
+        let mut app = App::new(r.git.clone());
+        app.set_tab(crate::app::Tab::History);
+        app.exec(Action::HistorySearch(format!("{} 0000000", &near[..7])));
+        assert_eq!(app.history.selected, 5);
+        let f = app.flash.as_ref().expect("a message");
+        assert_eq!(f.text, "Found 1 of 2 hashes (not found: 0000000)");
+    }
+
+    #[test]
+    fn no_hash_found_means_no_match_and_nothing_moves() {
+        let r = TestRepo::with_commits(PAGE + 20);
+        let mut app = App::new(r.git.clone());
+        app.set_tab(crate::app::Tab::History);
+        app.history.selected = 7;
+        app.exec(Action::HistorySearch("0000000, 1111111".into()));
+        assert_eq!(app.history.selected, 7);
+        assert!(!app.history.searching);
+        let f = app.flash.as_ref().expect("a message");
+        assert_eq!(f.text, "No commit matches '0000000, 1111111'");
+        assert_eq!(app.history.commits.len(), PAGE, "nothing extra was loaded");
+    }
+
+    #[test]
+    fn words_that_look_like_hashes_are_still_searched_as_text() {
+        let r = TestRepo::new();
+        r.commit_file("a.txt", "1\n", "first commit");
+        r.commit_file("b.txt", "b\n", "dead beef");
+        r.commit_file("c.txt", "c\n", "third commit");
+        let mut app = App::new(r.git.clone());
+        app.set_tab(crate::app::Tab::History);
+        app.exec(Action::HistorySearch("dead beef".into()));
+        assert_eq!(selected_commit(&app.history).unwrap().subject, "dead beef");
+        assert!(
+            app.flash.is_none(),
+            "{:?}",
+            app.flash.as_ref().map(|f| &f.text)
+        );
+    }
+
+    #[test]
+    fn a_newer_search_makes_the_pending_hash_search_stale() {
+        let r = TestRepo::with_commits(PAGE + 100);
+        let far = hash_of(&r, "HEAD~399");
+        let mut app = App::new(r.git.clone());
+        app.jobs.enabled = true;
+        app.set_tab(crate::app::Tab::History);
+        settle(&mut app);
+
+        app.exec(Action::HistorySearch(far));
+        assert!(app.history.searching);
+        app.exec(Action::HistorySearch("number 250 with".into()));
+        assert!(!app.history.searching);
+        let at = app.history.selected;
+        assert_eq!(at, 149);
+        settle(&mut app);
+        assert_eq!(app.history.selected, at, "the late answer did not move you");
+        assert_eq!(app.history.commits.len(), PAGE);
+    }
+
+    #[test]
+    fn the_search_popup_says_hashes_and_the_hint_fits() {
+        let (_r, mut app) = repo_with_history();
+        app.set_tab(crate::app::Tab::History);
+        app.on_key(press('/'));
+        let screen = render(&mut app, 120, 30);
+        assert!(
+            screen.contains("commit hash(es) (n / N to repeat)"),
+            "{screen}"
         );
     }
 

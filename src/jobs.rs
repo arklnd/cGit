@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use crate::gh::{Availability, Issue, IssueDetail, Pr, PrFull, Run, RunDetail, Workflow};
 use crate::git::{Commit, log::LogScope};
 use crate::update::CheckResult;
-use crate::views::history::Detail;
+use crate::views::history::{Detail, Located};
 
 pub enum JobResult {
     Detail {
@@ -24,6 +24,15 @@ pub enum JobResult {
         scope: LogScope,
         limit: usize,
         rows: Result<Vec<Commit>, String>,
+    },
+    /// A search by commit hash(es) for commits that were not loaded yet.
+    HashSearch {
+        scope: LogScope,
+        /// The search as typed; an answer for an older query is dropped.
+        query: String,
+        /// Select the first match once it is loaded (nothing matched in what was loaded).
+        jump: bool,
+        found: Result<Located, String>,
     },
     /// Whether `gh` can be used here; `generation` tells a stale answer from the latest one.
     GhStatus {

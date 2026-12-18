@@ -721,6 +721,12 @@ impl App {
                 JobResult::Log { scope, limit, rows } => {
                     views::history::on_log(self, scope, limit, rows)
                 }
+                JobResult::HashSearch {
+                    scope,
+                    query,
+                    jump,
+                    found,
+                } => views::history::on_hash_search(self, scope, query, jump, found),
                 JobResult::GhStatus { generation, avail } => {
                     self.apply_gh_status(generation, avail)
                 }

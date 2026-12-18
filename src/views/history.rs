@@ -675,6 +675,10 @@ fn diff_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Right => diff.hscroll_by(4),
         KeyCode::Char('n') => diff.next_hunk(),
         KeyCode::Char('N') => diff.prev_hunk(),
+        KeyCode::Char('e') => {
+            let target = diff.edit_target();
+            app.edit_hunk(target);
+        }
         _ => return false,
     }
     true
@@ -1041,6 +1045,33 @@ mod tests {
         r.sh(&["merge", "-q", "--no-ff", "--no-edit", "feature"]);
         let app = App::new(r.git.clone());
         (r, app)
+    }
+
+    #[test]
+    fn e_in_a_commit_diff_opens_the_file_at_the_hunk() {
+        let (_r, mut app) = repo_with_history();
+        app.set_tab(crate::app::Tab::History);
+        app.on_key(press('j'));
+        app.on_key(press('j'));
+        let file = app.history.detail.as_ref().unwrap().files[0].path.clone();
+        app.history.focus = Focus::Diff;
+        app.on_key(press('e'));
+        match app.external.take() {
+            Some(crate::app::External::Editor { path, line }) => {
+                assert_eq!(path, app.git.root.join(&file));
+                assert_eq!(line, Some(1), "the commit added a one line file");
+            }
+            _ => panic!("no editor was requested"),
+        }
+    }
+
+    #[test]
+    fn e_in_the_files_list_does_not_open_an_editor() {
+        let (_r, mut app) = repo_with_history();
+        app.set_tab(crate::app::Tab::History);
+        app.history.focus = Focus::Files;
+        app.on_key(press('e'));
+        assert!(app.external.is_none());
     }
 
     #[test]

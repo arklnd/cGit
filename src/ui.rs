@@ -308,6 +308,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("Space", "stage hunk"),
                 ("a/u", "whole file"),
                 ("d", "discard hunk"),
+                ("e", "edit"),
                 ("Esc", "back"),
             ],
         },
@@ -327,6 +328,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("j/k", "scroll"),
                 ("←/→", "sideways"),
                 ("n/N", "hunk"),
+                ("e", "edit"),
                 ("Esc", "back"),
             ],
         },
@@ -347,7 +349,13 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 ("d", "drop"),
                 ("B", "branch"),
             ],
-            stashes::Focus::Diff => vec![("j/k", "scroll"), ("←/→", "sideways"), ("Esc", "back")],
+            stashes::Focus::Diff => vec![
+                ("j/k", "scroll"),
+                ("←/→", "sideways"),
+                ("n/N", "hunk"),
+                ("e", "edit"),
+                ("Esc", "back"),
+            ],
         },
         Tab::Github => {
             use views::github::{Section, issues, pulls, runs};
@@ -363,14 +371,15 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                         ("s/a", "filter"),
                         ("o", "browser"),
                     ],
-                    pulls::Focus::Detail => vec![
-                        ("j/k", "scroll"),
-                        ("Tab", "diff/overview"),
-                        ("n/N", "hunk"),
-                        ("c", "checkout"),
-                        ("m", "merge"),
-                        ("Esc", "back"),
-                    ],
+                    pulls::Focus::Detail => {
+                        let mut keys =
+                            vec![("j/k", "scroll"), ("Tab", "diff/overview"), ("n/N", "hunk")];
+                        if app.github.pulls.show_diff {
+                            keys.push(("e", "open file"));
+                        }
+                        keys.extend([("c", "checkout"), ("m", "merge"), ("Esc", "back")]);
+                        keys
+                    }
                 },
                 Section::Issues => match app.github.issues.focus {
                     issues::Focus::List => vec![

@@ -527,6 +527,10 @@ fn diff_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Right => diff.hscroll_by(4),
         KeyCode::Char('n') => diff.next_hunk(),
         KeyCode::Char('N') => diff.prev_hunk(),
+        KeyCode::Char('e') => {
+            let target = diff.edit_target();
+            app.edit_hunk(target);
+        }
         _ => return false,
     }
     true

@@ -105,6 +105,10 @@ fn diff_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Right => diff.hscroll_by(4),
         KeyCode::Char('n') => diff.next_hunk(),
         KeyCode::Char('N') => diff.prev_hunk(),
+        KeyCode::Char('e') => {
+            let target = diff.edit_target();
+            app.edit_hunk(target);
+        }
         _ => return false,
     }
     true
@@ -298,6 +302,40 @@ mod tests {
         let mut app = App::new(r.git.clone());
         app.set_tab(crate::app::Tab::Stashes);
         (r, app)
+    }
+
+    #[test]
+    fn e_in_a_stash_diff_opens_the_work_tree_copy_at_the_hunk() {
+        let (_r, mut app) = setup();
+        app.on_key(press('n'));
+        for c in "wip".chars() {
+            app.on_key(press(c));
+        }
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.stashes.len(), 1);
+        assert!(app.status.is_clean());
+
+        app.on_key(press('l'));
+        assert_eq!(app.stash_view.focus, Focus::Diff);
+        app.on_key(press('e'));
+        match app.external.take() {
+            Some(crate::app::External::Editor { path, line }) => {
+                assert_eq!(path, app.git.root.join("a.txt"));
+                assert_eq!(line, Some(1));
+            }
+            _ => panic!("no editor was requested"),
+        }
+
+        // the untracked file only exists inside the stash now
+        app.on_key(press('n'));
+        app.on_key(press('e'));
+        assert!(app.external.is_none());
+        let note = app
+            .flash
+            .as_ref()
+            .map(|f| f.text.clone())
+            .unwrap_or_default();
+        assert!(note.contains("u.txt"), "{note}");
     }
 
     #[test]

@@ -1,3 +1,6 @@
+use std::ffi::OsString;
+use std::path::Path;
+
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 fn lower(c: char) -> char {
@@ -180,9 +183,111 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
+/// What `editor` (a command line such as `vim -p`) must be run with to open `path`, at `line`
+/// when it is known and the editor is one whose way of jumping to a line is known too. An
+/// editor that is not recognised simply opens the file.
+pub fn editor_invocation(editor: &str, path: &Path, line: Option<u32>) -> (String, Vec<OsString>) {
+    let mut parts = editor.split_whitespace();
+    let program = parts.next().unwrap_or("vi").to_string();
+    let mut args: Vec<OsString> = parts.map(OsString::from).collect();
+
+    let name = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    let name = ["exe", "cmd", "bat"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(&format!(".{ext}")))
+        .unwrap_or(&name);
+    let at_file = |n: u32| {
+        let mut s = path.as_os_str().to_owned();
+        s.push(format!(":{n}"));
+        s
+    };
+    match (name, line) {
+        (
+            "vim" | "vi" | "nvim" | "gvim" | "view" | "nano" | "emacs" | "emacsclient" | "micro"
+            | "kak",
+            Some(n),
+        ) => {
+            args.push(format!("+{n}").into());
+            args.push(path.into());
+        }
+        ("code" | "code-insiders" | "codium" | "cursor", Some(n)) => {
+            args.push("-g".into());
+            args.push(at_file(n));
+        }
+        ("hx" | "helix" | "subl" | "zed", Some(n)) => args.push(at_file(n)),
+        _ => args.push(path.into()),
+    }
+    (program, args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn invoke(editor: &str, line: Option<u32>) -> (String, Vec<String>) {
+        let (program, args) = editor_invocation(editor, Path::new("/r/src/a b.rs"), line);
+        (
+            program,
+            args.iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn vim_family_jumps_with_plus_line() {
+        for ed in [
+            "vim",
+            "vi",
+            "nvim",
+            "/usr/bin/vim",
+            "nano",
+            "emacs",
+            "micro",
+            "kak",
+        ] {
+            assert_eq!(
+                invoke(ed, Some(12)),
+                (ed.to_string(), vec!["+12".into(), "/r/src/a b.rs".into()]),
+                "{ed}"
+            );
+        }
+    }
+
+    #[test]
+    fn extra_arguments_stay_in_front_and_exe_is_ignored() {
+        assert_eq!(invoke("vim -p", Some(3)).1, ["-p", "+3", "/r/src/a b.rs"],);
+        assert_eq!(
+            invoke(r"C:\tools\Vim.EXE", Some(3)).1,
+            ["+3", "/r/src/a b.rs"],
+        );
+    }
+
+    #[test]
+    fn other_editors_use_their_own_syntax() {
+        assert_eq!(
+            invoke("code --wait", Some(9)).1,
+            ["--wait", "-g", "/r/src/a b.rs:9"]
+        );
+        assert_eq!(invoke("hx", Some(9)).1, ["/r/src/a b.rs:9"]);
+    }
+
+    #[test]
+    fn no_line_or_unknown_editor_just_opens_the_file() {
+        assert_eq!(invoke("vim", None).1, ["/r/src/a b.rs"]);
+        assert_eq!(
+            invoke("mystery-edit --x", Some(5)).1,
+            ["--x", "/r/src/a b.rs"]
+        );
+        assert_eq!(
+            invoke("", Some(5)),
+            ("vi".into(), vec!["+5".into(), "/r/src/a b.rs".into()])
+        );
+    }
 
     #[test]
     fn fuzzy_basics() {

@@ -213,7 +213,10 @@ fn list_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Char('s') => stash_popup(app),
         KeyCode::Char('e') => {
             if let Some(it) = selected(app) {
-                app.external = Some(External::Editor(app.git.root.join(&it.path)));
+                app.external = Some(External::Editor {
+                    path: app.git.root.join(&it.path),
+                    line: None,
+                });
             }
         }
         _ => return false,
@@ -245,9 +248,17 @@ fn diff_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Char('d') => hunk_action(app, true),
         KeyCode::Char('a') => stage_whole_file(app),
         KeyCode::Char('u') => unstage_whole_file(app),
+        KeyCode::Char('e') => edit_hunk(app),
         _ => return false,
     }
     true
+}
+
+/// `e` while looking at a diff: open the file in the editor at the selected hunk.
+fn edit_hunk(app: &mut App) {
+    let Some(item) = selected(app) else { return };
+    let line = app.changes.diff.edit_target().map(|t| t.line);
+    app.edit_file(&item.path, line);
 }
 
 fn plural(n: usize) -> String {
@@ -755,6 +766,77 @@ mod tests {
         r.write("new.txt", "hello\n");
         let app = App::new(r.git.clone());
         (r, app)
+    }
+
+    fn edit_request(app: &mut App) -> (std::path::PathBuf, Option<u32>) {
+        match app.external.take() {
+            Some(External::Editor { path, line }) => (path, line),
+            _ => panic!("no editor was requested"),
+        }
+    }
+
+    #[test]
+    fn e_in_the_diff_opens_the_file_at_the_selected_hunk() {
+        let (_r, mut app) = app_with_changes();
+        app.on_key(press('l'));
+        assert_eq!(app.changes.focus, Focus::Diff);
+        app.on_key(press('e'));
+        let (path, line) = edit_request(&mut app);
+        assert_eq!(path, app.git.root.join("a.txt"));
+        assert_eq!(
+            line,
+            Some(2),
+            "the first hunk starts at the change on line 2"
+        );
+
+        app.on_key(press('n'));
+        app.on_key(press('e'));
+        let (_, line) = edit_request(&mut app);
+        assert_eq!(line, Some(20), "the second hunk changes line 20");
+    }
+
+    #[test]
+    fn e_in_the_diff_of_an_untracked_file_opens_it_at_the_top() {
+        let (_r, mut app) = app_with_changes();
+        app.on_key(press('j'));
+        assert_eq!(app.changes.items[app.changes.selected].path, "new.txt");
+        app.on_key(press('l'));
+        app.on_key(press('e'));
+        let (path, line) = edit_request(&mut app);
+        assert_eq!(path, app.git.root.join("new.txt"));
+        assert_eq!(line, Some(1));
+    }
+
+    #[test]
+    fn e_in_the_diff_of_a_deleted_file_says_it_is_gone() {
+        let r = TestRepo::new();
+        r.commit_file("gone.txt", "x\n", "init");
+        std::fs::remove_file(r.dir.path().join("gone.txt")).unwrap();
+        let mut app = App::new(r.git.clone());
+        app.on_key(press('l'));
+        app.on_key(press('e'));
+        assert!(
+            app.external.is_none(),
+            "the editor must not open an empty buffer"
+        );
+        let note = app
+            .flash
+            .as_ref()
+            .map(|f| f.text.clone())
+            .unwrap_or_default();
+        assert!(
+            note.contains("gone.txt") && note.contains("not in the work tree"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn e_in_the_file_list_still_opens_the_file_without_a_line() {
+        let (_r, mut app) = app_with_changes();
+        app.on_key(press('e'));
+        let (path, line) = edit_request(&mut app);
+        assert_eq!(path, app.git.root.join("a.txt"));
+        assert_eq!(line, None);
     }
 
     #[test]

@@ -43,6 +43,13 @@ pub struct Diff {
     pub combined: bool,
 }
 
+/// Where to open a hunk in an editor: the file (relative to the repository root) and the line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditTarget {
+    pub path: String,
+    pub line: u32,
+}
+
 pub const MAX_LINES: usize = 40_000;
 
 /// `-a,b +c,d` from a hunk header.
@@ -233,6 +240,51 @@ impl Diff {
             .unwrap_or(0)
     }
 
+    /// The file hunk `hunk` belongs to and the line to open it at: the first changed line on
+    /// the new side, or for a pure deletion the line that now sits where the text was. A file
+    /// the diff deletes is named by its old path.
+    pub fn edit_target(&self, hunk: usize) -> Option<EditTarget> {
+        let h = self.hunks.get(hunk)?;
+        let path = self.file_before(h.start)?;
+        let changed = |i: &usize| matches!(self.lines[*i].kind, LineKind::Add | LineKind::Del);
+        let first = (h.body..h.end)
+            .find(changed)
+            .or_else(|| (h.body..h.end).find(|&i| self.lines[i].new_no.is_some()))?;
+        let line = self.lines[first]
+            .new_no
+            .or_else(|| self.lines[first..h.end].iter().find_map(|l| l.new_no))
+            .unwrap_or_else(|| self.number_before(first, false));
+        Some(EditTarget {
+            path,
+            line: line.max(1),
+        })
+    }
+
+    /// The file named by the closest `+++` header above line `before`.
+    fn file_before(&self, before: usize) -> Option<String> {
+        let mut deleted = false;
+        for l in self.lines[..before].iter().rev() {
+            if l.kind != LineKind::Meta {
+                continue;
+            }
+            if let Some(p) = l.raw.strip_prefix("+++ ") {
+                let p = header_path(p);
+                if p == "/dev/null" {
+                    deleted = true;
+                    continue;
+                }
+                return Some(strip_prefix(&p));
+            }
+            if deleted && let Some(p) = l.raw.strip_prefix("--- ") {
+                return Some(strip_prefix(&header_path(p)));
+            }
+            if l.raw.starts_with("diff ") {
+                break;
+            }
+        }
+        None
+    }
+
     /// A patch containing the file header and a single hunk, suitable for `git apply`.
     pub fn hunk_patch(&self, hunk: usize) -> Option<String> {
         let h = self.hunks.get(hunk)?;
@@ -284,6 +336,56 @@ impl Diff {
             .filter(|l| l.kind == LineKind::Del)
             .count();
         (a, d)
+    }
+}
+
+/// The path on a `---` / `+++` line: git quotes a name with special characters in C style and
+/// follows one with spaces by a tab.
+fn header_path(s: &str) -> String {
+    let Some(quoted) = s
+        .trim_end()
+        .strip_prefix('"')
+        .and_then(|q| q.strip_suffix('"'))
+    else {
+        return s.split('\t').next().unwrap_or(s).to_string();
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let mut chars = quoted.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.extend(c.to_string().bytes());
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push(b'\t'),
+            Some('n') => out.push(b'\n'),
+            Some('r') => out.push(b'\r'),
+            Some(d @ '0'..='7') => {
+                let mut v = d as u32 - '0' as u32;
+                for _ in 0..2 {
+                    match chars.peek() {
+                        Some(&o @ '0'..='7') => {
+                            v = v * 8 + (o as u32 - '0' as u32);
+                            chars.next();
+                        }
+                        _ => break,
+                    }
+                }
+                out.push(v as u8);
+            }
+            Some(other) => out.extend(other.to_string().bytes()),
+            None => out.push(b'\\'),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Drop the `a/` / `b/` (or `i/` `w/` `c/` `o/` with `diff.mnemonicPrefix`) git puts in front of
+/// the paths of a diff.
+fn strip_prefix(path: &str) -> String {
+    match path.as_bytes() {
+        [b'a' | b'b' | b'c' | b'i' | b'o' | b'w', b'/', ..] => path[2..].to_string(),
+        _ => path.to_string(),
     }
 }
 
@@ -354,6 +456,89 @@ index 111..222 100644
             "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,1 @@\n--- removed dashes\n keep\n",
         );
         assert_eq!(d.lines[4].kind, LineKind::Del);
+    }
+
+    // ---- where a hunk is opened in an editor ----------------------------------------
+
+    fn target(d: &Diff, hunk: usize) -> Option<(String, u32)> {
+        d.edit_target(hunk).map(|t| (t.path, t.line))
+    }
+
+    #[test]
+    fn a_hunk_opens_at_its_first_added_line() {
+        let d = Diff::parse(SAMPLE);
+        assert_eq!(target(&d, 0), Some(("f.txt".into(), 2)));
+        assert_eq!(target(&d, 1), Some(("f.txt".into(), 22)));
+        assert_eq!(target(&d, 2), None, "there is no third hunk");
+    }
+
+    #[test]
+    fn a_pure_deletion_opens_where_the_text_was() {
+        let d = Diff::parse(
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -4,4 +4,2 @@\n one\n-two\n-three\n four\n\
+             @@ -20,2 +18,1 @@\n keep\n-last\n",
+        );
+        assert_eq!(target(&d, 0), Some(("f".into(), 5)));
+        assert_eq!(
+            target(&d, 1),
+            Some(("f".into(), 18)),
+            "the last line that is left"
+        );
+        let all = Diff::parse("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +0,0 @@\n-a\n-b\n");
+        assert_eq!(target(&all, 0), Some(("f".into(), 1)));
+    }
+
+    #[test]
+    fn each_hunk_belongs_to_the_file_above_it() {
+        let d = Diff::parse(
+            "diff --git a/one b/one\n--- a/one\n+++ b/one\n@@ -1 +1 @@\n-a\n+b\n\
+             diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n\
+             diff --git a/dir/two b/dir/two\n--- a/dir/two\n+++ b/dir/two\n@@ -7 +7 @@\n-c\n+d\n\
+             @@ -30 +30 @@\n-e\n+f\n",
+        );
+        assert_eq!(target(&d, 0), Some(("one".into(), 1)));
+        assert_eq!(target(&d, 1), Some(("dir/two".into(), 7)));
+        assert_eq!(target(&d, 2), Some(("dir/two".into(), 30)));
+    }
+
+    #[test]
+    fn new_and_deleted_files_are_named_by_the_path_that_exists() {
+        let added = Diff::parse(
+            "diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n\
+             @@ -0,0 +1,2 @@\n+x\n+y\n",
+        );
+        assert_eq!(target(&added, 0), Some(("n.txt".into(), 1)));
+        let gone = Diff::parse(
+            "diff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- a/old.txt\n\
+             +++ /dev/null\n@@ -1,2 +0,0 @@\n-x\n-y\n",
+        );
+        assert_eq!(target(&gone, 0), Some(("old.txt".into(), 1)));
+    }
+
+    #[test]
+    fn odd_header_paths_are_decoded() {
+        let spaces = Diff::parse(
+            "diff --git a/my file.txt b/my file.txt\n--- a/my file.txt\t\n+++ b/my file.txt\t\n\
+             @@ -1 +1 @@\n-a\n+b\n",
+        );
+        assert_eq!(target(&spaces, 0), Some(("my file.txt".into(), 1)));
+        let quoted = Diff::parse(
+            "diff --git \"a/t\\tab\" \"b/t\\tab\"\n--- \"a/t\\tab\"\n+++ \"b/t\\tab \\\"q\\\" \\303\\251\"\n\
+             @@ -1 +1 @@\n-a\n+b\n",
+        );
+        assert_eq!(target(&quoted, 0), Some(("t\tab \"q\" é".into(), 1)));
+        let mnemonic = Diff::parse("diff --git i/f w/f\n--- i/f\n+++ w/f\n@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(target(&mnemonic, 0), Some(("f".into(), 1)));
+    }
+
+    #[test]
+    fn regrouped_whole_file_hunks_open_at_their_own_change() {
+        let mut r = repo_with_changes(60, &[5, 50]);
+        let mut d = git_diff(&mut r, 3, true);
+        d.regroup(3);
+        assert_eq!(d.hunks.len(), 2);
+        assert_eq!(target(&d, 0), Some(("f.txt".into(), 5)));
+        assert_eq!(target(&d, 1), Some(("f.txt".into(), 50)));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
-use crate::git::diff::{Diff, LineKind};
+use crate::git::diff::{Diff, EditTarget, LineKind};
 use crate::hits::{Hit, Hits, Pane};
 use crate::listview::{draw_hscrollbar, draw_scrollbar};
 use crate::settings::{DiffLayout, SideBySideOpts, Unchanged};
@@ -489,6 +489,11 @@ impl DiffView {
 
     pub fn selected_patch(&self) -> Option<String> {
         self.diff.hunk_patch(self.hunk)
+    }
+
+    /// The file and line to open in an editor for the selected hunk.
+    pub fn edit_target(&self) -> Option<EditTarget> {
+        self.diff.edit_target(self.hunk)
     }
 
     /// Make sure the colours match the current text and theme: pick up a finished background

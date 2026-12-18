@@ -10,6 +10,7 @@ use ratatui::layout::Rect;
 use crate::action::{Action, GhCmd, GitCmd, Step};
 use crate::diffview::ViewOpts;
 use crate::gh::{self, Availability, Gh};
+use crate::git::diff::EditTarget;
 use crate::git::status::{Status, parse_status};
 use crate::git::{Branch, DiffOpts, Git, RepoState, Stash};
 use crate::hits::{Hit, Hits, Pane};
@@ -121,12 +122,10 @@ pub struct Task {
 pub const BUSY_BOX_AFTER: Duration = Duration::from_millis(250);
 
 pub enum External {
-    Editor(PathBuf),
+    /// Open a file in `$VISUAL` / `$EDITOR`, at `line` when the editor knows how to jump there.
+    Editor { path: PathBuf, line: Option<u32> },
     /// A program that needs the terminal to itself, e.g. `gh auth login`.
-    Command {
-        program: PathBuf,
-        args: Vec<String>,
-    },
+    Command { program: PathBuf, args: Vec<String> },
 }
 
 /// What cGit knows about the `gh` command line.
@@ -871,6 +870,26 @@ impl App {
                 )));
             }
             _ => {}
+        }
+    }
+
+    /// Open `path` (relative to the repository root) in the editor, at `line` when known. A file
+    /// that is not in the work tree (deleted, renamed, or only part of an old commit) is
+    /// reported instead of handing the editor an empty new buffer.
+    pub fn edit_file(&mut self, path: &str, line: Option<u32>) {
+        let full = self.git.root.join(path);
+        if !full.is_file() {
+            self.flash_err(format!("'{path}' is not in the work tree"));
+            return;
+        }
+        self.external = Some(External::Editor { path: full, line });
+    }
+
+    /// `e` in a diff: open the file of the selected hunk at that hunk.
+    pub fn edit_hunk(&mut self, target: Option<EditTarget>) {
+        match target {
+            Some(t) => self.edit_file(&t.path, Some(t.line)),
+            None => self.flash_info("No hunk to open"),
         }
     }
 

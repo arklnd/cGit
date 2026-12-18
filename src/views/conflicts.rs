@@ -251,7 +251,10 @@ fn keep_or_remove(app: &mut App, file: Option<FileEntry>, keep: bool) {
 
 fn edit(app: &mut App, file: Option<FileEntry>) {
     if let Some(f) = file {
-        app.external = Some(External::Editor(app.git.root.join(&f.path)));
+        app.external = Some(External::Editor {
+            path: app.git.root.join(&f.path),
+            line: None,
+        });
     }
 }
 

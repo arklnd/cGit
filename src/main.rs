@@ -145,8 +145,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 
 /// Suspend the TUI, run the user's editor, then restore the screen.
 fn run_external(terminal: &mut DefaultTerminal, app: &mut App, ext: External) {
-    let path = match ext {
-        External::Editor(path) => path,
+    let (path, line) = match ext {
+        External::Editor { path, line } => (path, line),
         External::Command { program, args } => {
             set_mouse(false);
             ratatui::restore();
@@ -166,15 +166,12 @@ fn run_external(terminal: &mut DefaultTerminal, app: &mut App, ext: External) {
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "vi".to_string());
-    let mut parts = editor.split_whitespace();
-    let program = parts.next().unwrap_or("vi").to_string();
-    let extra: Vec<String> = parts.map(|s| s.to_string()).collect();
+    let (program, args) = util::editor_invocation(&editor, &path, line);
 
     set_mouse(false);
     ratatui::restore();
     let status = Command::new(&program)
-        .args(&extra)
-        .arg(&path)
+        .args(&args)
         .current_dir(&app.git.root)
         .status();
     *terminal = ratatui::init();

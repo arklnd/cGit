@@ -542,7 +542,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("A", "amend last commit"),
             ("d / D", "discard file / discard everything"),
             ("s", "stash changes (includes untracked files)"),
-            ("e", "open file in $VISUAL / $EDITOR"),
+            (
+                "e",
+                "open file in $VISUAL / $EDITOR (inside the diff: at the selected hunk)",
+            ),
         ],
     ),
     (
@@ -568,6 +571,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "tag commit    C cherry-pick    v revert    R reset menu",
             ),
             ("y", "copy commit hash to the clipboard (OSC 52)"),
+            (
+                "e",
+                "in the diff: open the file at the selected hunk (the work-tree copy, so the line can be off)",
+            ),
         ],
     ),
     (
@@ -592,6 +599,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("n", "new stash         a  apply (keep)"),
             ("Enter / o", "pop (apply and drop)      d  drop"),
             ("B", "create a branch from the stash"),
+            (
+                "e",
+                "in the diff: open the file at the selected hunk (the work-tree copy, so the line can be off)",
+            ),
         ],
     ),
     (
@@ -635,6 +646,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "edit  /  close or reopen  /  ready or draft  /  update branch",
             ),
             ("d  Tab", "show the diff / flip between diff and overview"),
+            (
+                "e (diff)",
+                "open the file at the selected hunk (the work-tree copy); on the list and overview e edits the pull request",
+            ),
             ("Issues", ""),
             ("n  C  x", "new issue  /  comment  /  close or reopen"),
             ("B  e", "create and check out a branch for it  /  edit"),

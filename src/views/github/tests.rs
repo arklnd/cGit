@@ -341,6 +341,40 @@ fn moving_down_shows_the_next_pull_request() {
 }
 
 #[test]
+fn e_in_the_pull_request_diff_opens_the_file_at_the_hunk() {
+    let mut fx = setup();
+    open_github(&mut fx.app);
+    press(&mut fx.app, 'd');
+    let s = screen(&mut fx.app, 150, 30);
+    assert!(s.contains("fn logout() {}"), "{s}");
+
+    // login.rs is not in this work tree: say so instead of opening an empty buffer
+    press(&mut fx.app, 'e');
+    assert!(fx.app.external.is_none());
+    assert!(
+        fx.app.popup.is_none(),
+        "`e` in the diff must not edit the pull request"
+    );
+    assert!(flash(&fx.app).contains("login.rs"), "{}", flash(&fx.app));
+
+    fx.repo.write("login.rs", "fn login() {}\nfn other() {}\n");
+    press(&mut fx.app, 'e');
+    match fx.app.external.take() {
+        Some(crate::app::External::Editor { path, line }) => {
+            assert_eq!(path, fx.app.git.root.join("login.rs"));
+            assert_eq!(line, Some(2), "the added line is line 2");
+        }
+        _ => panic!("no editor was requested"),
+    }
+
+    // in the overview `e` is still "edit the pull request"
+    key(&mut fx.app, KeyCode::Tab);
+    press(&mut fx.app, 'e');
+    assert!(fx.app.external.is_none());
+    assert!(fx.app.popup.is_some());
+}
+
+#[test]
 fn the_diff_comes_from_gh_into_the_diff_viewer() {
     let mut fx = setup();
     open_github(&mut fx.app);

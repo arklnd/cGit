@@ -62,7 +62,7 @@ cGit --update --channel pre-release    # also consider the builds made for every
 
 | Tab | What it does |
 |---|---|
-| **1 Changes** | Staged / unstaged / conflicted files with a live diff. Stage or unstage files, **single hunks, or everything at once**; discard, stash, commit (with amend), open a file in `$VISUAL`/`$EDITOR`. Refreshes by itself when files change on disk. |
+| **1 Changes** | Staged / unstaged / conflicted files with a live diff. Stage or unstage files, **single hunks, or everything at once**; discard, stash, commit (with amend), open a file in `$VISUAL`/`$EDITOR` (from a diff: at the selected hunk). Refreshes by itself when files change on disk. |
 | **2 History** | Commit graph drawn with rounded box characters (`●` commit, `○` merge, `◉` HEAD, `│ ╭ ╮ ╰ ╯ ├ ┤ ┬ ┴ ┼ ─` for lanes, forks, merges and crossings), one row per commit, one color per branch, plus branch/tag/remote badges. Commit details, per-file diffs with `+/−` counts, zoom mode, search, all-branches vs current-branch scope, older commits are paged in on demand, and details load in the background so scrolling stays smooth. Checkout, branch here, tag, cherry-pick, revert, reset (soft/mixed/hard), copy hash. |
 | **3 Branches** | Local, remote and tag lists with ahead/behind, what is unique to each side, switch, create, rename, delete (local, remote, tag), merge (ff / no-ff / squash), rebase. |
 | **4 Stashes** | List, preview the diff, new stash (includes untracked files), apply, pop, drop, branch from stash. |
@@ -106,11 +106,11 @@ Global: `1`-`7` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` 
 | `j` `k` | select file | `j` `k` `g` `G` | move |
 | `Space` | stage / unstage | `Tab` | graph → files → diff |
 | `a` / `u` | stage all / unstage all files (in the diff: this whole file) | `Enter` | zoom detail panel |
-| `Enter` | focus diff (`n` `N` hunk, `Space` stage hunk, `d` discard hunk) | `/` `n` `N` | search / next / previous |
+| `Enter` | focus diff (`n` `N` hunk, `Space` stage hunk, `d` discard hunk, `e` edit at the hunk) | `/` `n` `N` | search / next / previous |
 | `c` / `A` | commit / amend (`c` offers to stage everything if nothing is staged; `Ctrl+S` commits) | `a` | all branches ⇄ current |
 | `d` / `D` | discard file / everything | `c` `B` `t` | checkout / new branch / tag |
 | `s` | stash | `C` `v` `R` | cherry-pick / revert / reset |
-| `e` | open in editor | `y` | copy hash (OSC 52) |
+| `e` | open in editor (in the diff: at the hunk) | `y` | copy hash (OSC 52) |
 
 | Branches | | Stashes | | Conflicts | |
 |---|---|---|---|---|---|
@@ -120,6 +120,23 @@ Global: `1`-`7` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` 
 | `m` / `R` | merge / rebase | `d` | drop | `s` | save and stage |
 | `e` | rename | `B` | branch from stash | `O` `T` | take whole side |
 | `/` | filter | | | `C` `A` `S` | continue / abort / skip |
+
+### Editing from a diff
+
+In every diff viewer (Changes, History, Stashes and the diff of a pull request) `e` opens the file of
+the selected hunk in `$VISUAL` / `$EDITOR` (`vi` when neither is set) with the cursor on the first
+changed line of that hunk. Pick the hunk with `n` `N`, by scrolling, or by clicking it. When the
+editor exits, cGit refreshes.
+
+* The line is passed the way the editor expects it: `+N` for vim, nvim, vi, nano, emacs, micro and
+  kak, `-g file:N` for VS Code (`code`, `codium`, `cursor`), `file:N` for `hx`, `subl` and `zed`. Any
+  other editor just opens the file. Extra arguments in `$VISUAL` (`vim -p`) are kept.
+* The file is always the copy in your work tree. In *Changes* that is the file you are looking at; in
+  History, Stashes and pull requests the diff is of something older, so the line can be off if the
+  file has changed since, and a file that is not in the work tree (deleted, renamed, or only part of
+  that commit) is reported in the status bar instead of opening an empty buffer.
+* In the pull request diff `e` opens the file; editing the pull request itself (title, labels, …) is
+  `e` on the list or the overview (`Tab` flips between overview and diff).
 
 ### Settings keys
 
@@ -141,7 +158,7 @@ Global: `1`-`7` / `H` `L` switch tab · `b` branch switcher · `f` fetch · `p` 
 | `s` `a` `/` | state filter · scope filter (everyone / mine / review requested …) · search |
 | `Ctrl+R` `F5` | refresh pull requests, issues and actions at once (`r` does that too, and refreshes git as well) |
 | `o` `y` | open in the browser · copy the link |
-| **Pull requests** | `c` check out · `n` new (fill from the commits, as a draft, write title and description, or the browser) · `m` merge (asks how, then confirms) · `v` review · `C` comment · `e` edit · `x` close / reopen · `R` ready ⇄ draft · `u` update branch · `d` diff (`Tab` flips diff ⇄ overview, `n` `N` hunk) |
+| **Pull requests** | `c` check out · `n` new (fill from the commits, as a draft, write title and description, or the browser) · `m` merge (asks how, then confirms) · `v` review · `C` comment · `e` edit · `x` close / reopen · `R` ready ⇄ draft · `u` update branch · `d` diff (`Tab` flips diff ⇄ overview, `n` `N` hunk, `e` open the file at the hunk) |
 | **Issues** | `n` new · `C` comment · `x` close / reopen · `B` branch for the issue · `e` edit |
 | **Actions** | `v` log · `R` re-run · `F` re-run failed jobs · `X` cancel · `W` start a workflow on this branch |
 

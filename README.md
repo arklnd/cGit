@@ -46,6 +46,12 @@ cGit --update --channel pre-release    # also consider the builds made for every
   a pre-release has to be asked for by its version (`cargo install cGit --version 0.0.7-pre.20`
   or `cargo binstall cGit@0.0.7-pre.20`), which is what cGit tells a cargo-installed copy. Choose in
   *Settings → Updates* (`update_channel` in `settings.conf`) or per run with `--channel`.
+  Switching the channel there asks GitHub again instead of using the list kept from the last
+  check (which can be a day old, and pre-releases come with every push). `cGit --update` itself
+  uses the saved channel, so what cGit prints for a pre-release is
+  `cGit --update --channel pre-release`, and `--check-update` on stable mentions a newer
+  pre-release when there is one. (Windows builds up to 0.0.7 could not save settings at all, so
+  for them `--channel pre-release` is the way to opt in.)
 * **Opting out:** *Settings → Updates → Check for updates* (`update_check = false`), or
   `CGIT_NO_UPDATE_CHECK=1`; the automatic check is also skipped when `CI` is set. All it sends is an
   ordinary HTTPS request for the list of releases of `arklnd/cGit` on GitHub, with a

@@ -102,9 +102,15 @@ impl InstallSource {
     }
 
     /// The way to get `release`. Cargo never picks a pre-release by itself (`cargo install cGit`
-    /// installs the last full release), so for one the version has to be named.
+    /// installs the last full release), so for one the version has to be named. The same goes
+    /// for `cGit --update`, which looks at the saved channel: where none can be saved (older
+    /// Windows builds had no settings file) a plain `--update` is a stable one and would say
+    /// "up to date", so a pre-release is asked for by name.
     pub fn advice_for(&self, release: &Release) -> String {
         match self {
+            InstallSource::Standalone if release.prerelease => {
+                "run `cGit --update --channel pre-release`".to_string()
+            }
             InstallSource::Cargo if release.prerelease => format!(
                 "run `cargo binstall cGit@{v}` (or `cargo install cGit --version {v}`)",
                 v = release.version

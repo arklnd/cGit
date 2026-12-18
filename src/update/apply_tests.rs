@@ -367,6 +367,52 @@ fn the_channel_decides_which_release_is_offered() {
 }
 
 #[test]
+fn up_to_date_on_stable_still_points_to_a_newer_pre_release() {
+    // 9.9.9 is the newest full release and 10.0.0-pre.20 is out: with no channel saved (or
+    // none that can be saved) the answer used to be a bare "up to date"
+    let server = release_server("9.9.9", None);
+    let dir = tempfile::tempdir().unwrap();
+    let exe = old_exe(&dir);
+    let ctx = context(&server, &exe, "9.9.9", InstallSource::Standalone);
+
+    let (code, out, _) = run(false, Channel::Stable, &ctx);
+
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("cGit 9.9.9 is up to date (stable channel)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pre-release channel has cGit 10.0.0-pre.20")
+            && out.contains("cGit --update --channel pre-release"),
+        "{out}"
+    );
+    // asking for that channel then does offer it
+    let (_, out, _) = run(false, Channel::Prerelease, &ctx);
+    assert!(out.contains("cGit 10.0.0-pre.20 is available"), "{out}");
+    assert!(
+        out.contains("cGit --update --channel pre-release"),
+        "what is printed can be run as it stands: {out}"
+    );
+    assert!(
+        !run(false, Channel::Prerelease, &ctx)
+            .1
+            .contains("up to date"),
+        "no contradiction"
+    );
+
+    // a package manager cannot take a pre-release from here: no hint for it
+    let ctx = context(
+        &server,
+        &exe,
+        "9.9.9",
+        InstallSource::Managed("Scoop".into()),
+    );
+    let (_, out, _) = run(false, Channel::Stable, &ctx);
+    assert!(!out.contains("pre-release channel has"), "{out}");
+}
+
+#[test]
 fn being_up_to_date_downloads_nothing() {
     let server = release_server("9.9.9", None);
     let dir = tempfile::tempdir().unwrap();
@@ -512,6 +558,110 @@ fn a_requested_check_fills_the_cache_for_the_next_start() {
     // so the background check at the next start needs no network
     let again = check(Some(&cache), false, &nowhere_endpoints());
     assert!(again.releases.is_ok());
+}
+
+mod in_the_app {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::app::App;
+    use crate::git::testutil::TestRepo;
+    use crate::jobs::JobResult;
+
+    fn old_entry(tag: &str, prerelease: bool, published: &str) -> Entry {
+        Entry {
+            tag_name: tag.to_string(),
+            prerelease,
+            draft: false,
+            published_at: Some(published.to_string()),
+        }
+    }
+
+    /// Wait for the check that was started in the background and hand its answer to the app.
+    fn finish_check(app: &mut App) {
+        match app.jobs.rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(JobResult::Update { manual, result }) => app.on_update_check(result, manual),
+            _ => panic!("no answer to the check"),
+        }
+    }
+
+    fn app_with(server: &Server, dir: &tempfile::TempDir, repo: &TestRepo) -> App {
+        let mut app = App::new(repo.git.clone());
+        app.jobs.enabled = true;
+        app.update.background_forbidden = false;
+        app.settings_path = Some(dir.path().join("settings.conf"));
+        app.update.endpoints = Endpoints {
+            releases: format!("http://{}/releases", server.addr),
+            download: format!("http://{}/dl", server.addr),
+        };
+        app
+    }
+
+    #[test]
+    fn choosing_pre_release_looks_at_github_again_instead_of_the_list_kept_this_morning() {
+        let server = release_server("9.9.9", None);
+        let dir = tempfile::tempdir().unwrap();
+        let repo = TestRepo::new();
+        let mut app = app_with(&server, &dir, &repo);
+
+        // the list from an earlier start, still "fresh" (less than a day old), made before the
+        // newest pre-release was published
+        let cache = cache_path(app.settings_path.as_deref()).unwrap();
+        state::save(
+            &cache,
+            &state::Cache {
+                checked_at: state::now(),
+                releases: vec![old_entry("v0.0.1", false, "2000-01-01T00:00:00Z")],
+            },
+        );
+        app.start_update_check_for_test();
+        finish_check(&mut app);
+        assert!(app.update.available.is_none());
+        assert!(
+            server.hits().is_empty(),
+            "the kept list was enough at start"
+        );
+
+        let mut s = app.settings.clone();
+        s.update_channel = Channel::Prerelease;
+        app.update_settings(s);
+        finish_check(&mut app);
+
+        assert_eq!(server.hits(), ["/releases"], "GitHub was asked");
+        assert_eq!(
+            app.update.available.as_ref().map(|r| r.tag.as_str()),
+            Some("v10.0.0-pre.20")
+        );
+        // and what it said is kept for the next start
+        assert!(state::load(&cache).unwrap().releases.len() >= 2);
+    }
+
+    #[test]
+    fn it_stays_quiet_when_the_automatic_check_is_off() {
+        let server = release_server("9.9.9", None);
+        let dir = tempfile::tempdir().unwrap();
+        let repo = TestRepo::new();
+        let mut app = app_with(&server, &dir, &repo);
+        let mut s = app.settings.clone();
+        s.update_check = false;
+        app.update_settings(s);
+
+        let mut s = app.settings.clone();
+        s.update_channel = Channel::Prerelease;
+        app.update_settings(s);
+
+        assert!(!app.update.checking, "the setting is honoured");
+        assert!(server.hits().is_empty());
+
+        // the same when the environment forbids it (CGIT_NO_UPDATE_CHECK, CI)
+        let mut app = app_with(&server, &dir, &repo);
+        app.update.background_forbidden = true;
+        let mut s = app.settings.clone();
+        s.update_channel = Channel::Prerelease;
+        app.update_settings(s);
+        assert!(!app.update.checking);
+        assert!(server.hits().is_empty());
+    }
 }
 
 fn nowhere_endpoints() -> Endpoints {

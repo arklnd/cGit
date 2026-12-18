@@ -441,8 +441,10 @@ impl App {
         if channel_changed {
             self.update.choose(self.settings.update_channel);
         }
-        if check_turned_on {
-            self.check_updates(false);
+        // The list can be a day old, and pre-releases come with every push: a newly chosen
+        // channel is looked at afresh, not in what was kept from the last start.
+        if channel_changed || check_turned_on {
+            self.start_update_check(false, channel_changed);
         }
         self.save_settings();
         self.sync();
@@ -453,6 +455,17 @@ impl App {
     /// Look for a newer cGit on a worker thread. The automatic check (`manual` false) respects
     /// the setting and `CGIT_NO_UPDATE_CHECK`; one somebody asked for always runs.
     pub fn check_updates(&mut self, manual: bool) {
+        self.start_update_check(manual, manual);
+    }
+
+    /// The automatic check as it runs at start (tests only: `new` does not start it there).
+    #[cfg(test)]
+    pub fn start_update_check_for_test(&mut self) {
+        self.start_update_check(false, false);
+    }
+
+    /// `force` asks GitHub even when the list kept from an earlier check is less than a day old.
+    fn start_update_check(&mut self, manual: bool, force: bool) {
         if !cfg!(feature = "self-update") {
             if manual {
                 self.flash_info("This build of cGit was made without update support");
@@ -462,14 +475,15 @@ impl App {
         if self.update.checking || !self.jobs.enabled {
             return;
         }
-        if !manual && (!self.settings.update_check || update::background_check_disabled()) {
+        if !manual && (!self.settings.update_check || self.update.background_forbidden) {
             return;
         }
         self.update.checking = true;
         let cache = update::cache_path(self.settings_path.as_deref());
+        let endpoints = self.update.endpoints.clone();
         let tx = self.jobs.tx.clone();
         thread::spawn(move || {
-            let result = update::check(cache.as_deref(), manual, &update::Endpoints::default());
+            let result = update::check(cache.as_deref(), force, &endpoints);
             let _ = tx.send(JobResult::Update { manual, result });
         });
         if manual {

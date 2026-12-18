@@ -276,13 +276,24 @@ fn cargo_has_to_be_told_which_pre_release_to_install() {
     );
     // the other sources have their own way of saying it
     assert_eq!(
-        InstallSource::Standalone.advice_for(&pre),
+        InstallSource::Standalone.advice_for(&stable),
         InstallSource::Standalone.advice()
     );
     assert_eq!(
         InstallSource::Managed("Scoop".into()).advice_for(&pre),
         "update it with Scoop"
     );
+}
+
+#[test]
+fn a_downloaded_copy_is_told_to_name_the_pre_release_channel() {
+    // `cGit --update` reads the saved channel; where there is none (older Windows builds could
+    // not save settings) it is Stable, and a plain `--update` answered "up to date"
+    let pre = Release::from_entry(&entry("v0.0.8-pre.21", true, "2026-12-19T12:00:00Z")).unwrap();
+    let advice = InstallSource::Standalone.advice_for(&pre);
+    assert_eq!(advice, "run `cGit --update --channel pre-release`");
+    // and the flag it names is one the command knows
+    assert_eq!(Channel::parse("pre-release"), Some(Channel::Prerelease));
 }
 
 // ----------------------------------------------------------------------- cache

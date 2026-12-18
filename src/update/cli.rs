@@ -120,6 +120,19 @@ pub fn run_with(
             "cGit {current} is up to date ({} channel).",
             channel.key()
         );
+        // the channel is the saved setting unless a flag says otherwise: when it is not the one
+        // that was meant, say what the other one has instead of leaving it at "up to date"
+        if channel == Channel::Stable
+            && !matches!(ctx.source, InstallSource::Managed(_))
+            && let Some(pre) = newer_than(current, &releases, Channel::Prerelease)
+        {
+            let _ = writeln!(
+                out,
+                "The pre-release channel has cGit {}: {}",
+                pre.version,
+                ctx.source.advice_for(pre)
+            );
+        }
         return 0;
     };
 

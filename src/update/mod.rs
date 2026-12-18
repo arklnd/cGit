@@ -336,6 +336,10 @@ pub struct UpdateState {
     /// The tag that was already announced in the status bar, so it is only said once.
     pub announced: Option<String>,
     pub source: InstallSource,
+    /// Where a check looks; GitHub, except in tests.
+    pub endpoints: Endpoints,
+    /// `CGIT_NO_UPDATE_CHECK` or CI: nothing looks for updates unless somebody asks.
+    pub background_forbidden: bool,
 }
 
 impl UpdateState {
@@ -348,6 +352,8 @@ impl UpdateState {
             available: None,
             announced: None,
             source: InstallSource::detect(),
+            endpoints: Endpoints::default(),
+            background_forbidden: background_check_disabled(),
         }
     }
 
